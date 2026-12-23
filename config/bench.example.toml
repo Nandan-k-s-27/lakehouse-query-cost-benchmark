@@ -35,6 +35,9 @@ workspace_id = "00000000-0000-0000-0000-000000000000"
 lakehouse_id = "00000000-0000-0000-0000-000000000000"
 region = "Central India"
 capacity = "F4"
+# Read this in the workspace settings, under Fabric Warehouse. Metered cost is reported only when it is false,
+# because acceleration is billed at another rate.
+# query_acceleration = false
 edition = "Pay-as-you-go"
 # Read the CU-hour price for your region and capacity type on the day you run.
 # units_per_hour = 4               # capacity units of the SKU: F2 = 2, F4 = 4, trial = 64

@@ -5,7 +5,8 @@ from __future__ import annotations
 import contextlib
 import os
 import platform
-from collections.abc import Sequence
+import threading
+from collections.abc import Iterator, Sequence
 from itertools import count
 from pathlib import Path
 
@@ -15,6 +16,11 @@ from harness.adapters.base import Adapter, Metrics
 
 
 class DuckDBAdapter(Adapter):
+    def __init__(self, config: dict) -> None:
+        super().__init__(config)
+        self._data: Path | None = None
+        self._timed_out = threading.Event()
+
     def connect(self) -> None:
         path = Path(self.config["database"])
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -35,11 +41,34 @@ class DuckDBAdapter(Adapter):
     def close(self) -> None:
         self._db.close()
 
-    def cancel(self, statement_id: str | None = None) -> None:
-        with contextlib.suppress(Exception):
+    @contextlib.contextmanager
+    def _statement_timeout(self, timeout_s: int | None) -> Iterator[None]:
+        """DuckDB has no limit of its own, so a timer interrupts the statement."""
+        if timeout_s is None:
+            yield
+            return
+
+        def stop() -> None:
+            self._timed_out.set()
             self._db.interrupt()
 
+        timer = threading.Timer(timeout_s, stop)
+        timer.daemon = True
+        self._timed_out.clear()
+        timer.start()
+        try:
+            yield
+        except duckdb.InterruptException as error:
+            if self._timed_out.is_set():
+                raise TimeoutError(f"the statement timed out after {timeout_s} s") from error
+            raise
+        finally:
+            # Joined, so that a late interrupt cannot reach the next statement.
+            timer.cancel()
+            timer.join()
+
     def _run(self, sql: str, tag: str) -> tuple[list[str], list[tuple], str]:
+        # On an interrupt DuckDB stops the statement itself, before it raises.
         cursor = self._db.execute(sql)
         columns = [column[0] for column in cursor.description or []]
         return columns, cursor.fetchall(), f"local-{next(self._ids)}"
@@ -60,7 +89,7 @@ class DuckDBAdapter(Adapter):
         self._data = data
 
     def script_values(self) -> dict[str, str]:
-        return {"files": self._data.resolve().as_posix().replace("'", "''")} if hasattr(self, "_data") else {}
+        return {} if self._data is None else {"files": self._data.resolve().as_posix().replace("'", "''")}
 
     def metrics(self, statement_ids: Sequence[str], started_at: str) -> dict[str, Metrics]:
         return {}  # In-process: the client time is the engine time.

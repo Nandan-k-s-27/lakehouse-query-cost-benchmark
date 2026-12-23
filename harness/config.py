@@ -47,6 +47,7 @@ ALLOWED_KEYS: dict[str, frozenset[str]] = {
             "lakehouse_id",
             "region",
             "capacity",
+            "query_acceleration",
             "edition",
             "units_per_hour",
             "unit_price_usd",
@@ -103,6 +104,8 @@ def load_config(platform: str) -> dict:
             raise SystemExit(f"[{platform}].price_source in {path.name} must be a non-empty string.")
         if "credit_quota" in config and not _is_positive_finite_number(config["credit_quota"]):
             raise SystemExit(f"[{platform}].credit_quota in {path.name} must be a finite number greater than 0.")
+        if "query_acceleration" in config and not isinstance(config["query_acceleration"], bool):
+            raise SystemExit(f"[{platform}].query_acceleration in {path.name} must be true or false.")
     elif "threads" in config and (
         not isinstance(config["threads"], int) or isinstance(config["threads"], bool) or config["threads"] <= 0
     ):

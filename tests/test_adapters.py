@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from harness.adapters.base import Adapter, redact_secrets
 from harness.adapters.databricks import DatabricksAdapter
+from harness.adapters.duckdb import DuckDBAdapter
 from harness.adapters.fabric import FabricAdapter
 from harness.adapters.snowflake import SnowflakeAdapter
+from harness.sqlfiles import ROOT, Variant, render
 
 
 class Cursor:
@@ -34,7 +39,7 @@ class Cursor:
         self.log.append((sql, params))
         for key, reply in self.script.items():
             if key in sql:
-                if isinstance(reply, Exception):
+                if isinstance(reply, BaseException):
                     raise reply
                 columns, self.rows = reply
                 self.description = [(c,) for c in columns]
@@ -43,7 +48,9 @@ class Cursor:
 
 def attach(adapter, script):
     log = []
-    adapter._db = SimpleNamespace(cursor=lambda: Cursor(script, log), close=lambda: None)
+    adapter._db = SimpleNamespace(
+        cursor=lambda: Cursor(script, log), close=lambda: None, account=None, user=None, host=None
+    )
     return log
 
 
@@ -316,7 +323,9 @@ def test_fabric_asks_whether_the_cache_is_off(fabric, value, off):
 
 
 def test_fabric_metrics_turn_vcore_time_into_cu_hours(fabric):
-    attach(fabric, {"exec_requests_history": (["label"], [("r1", 2000, 3_600_000, 0, 12.5), ("r2", 5, None, 2, None)])})
+    fabric.config["query_acceleration"] = False
+    rows = [("r1", 2000, 3_600_000, 0, 0, 12.5), ("r2", 5, None, 2, 0, None)]
+    attach(fabric, {"exec_requests_history": (["label"], rows)})
     found = fabric.metrics(["r1", "r2"], "")
     assert found["r1"].metered_units == pytest.approx(0.538)  # one vCore for one hour
     assert found["r1"].bytes_scanned == 12_500_000
@@ -371,7 +380,7 @@ def test_fabric_metrics_empty_none_coalesce_and_time_filter(fabric):
     assert fabric.metrics([], "2026-12-23T10:00:00+00:00") == {}
     assert not log
 
-    log = attach(fabric, {"exec_requests_history": (["label"], [("r1", None, None, None, None)])})
+    log = attach(fabric, {"exec_requests_history": (["label"], [("r1", None, None, None, None, None)])})
     found = fabric.metrics(["r1"], "2026-12-23T10:00:00+00:00")
     sql, params = log[0]
     assert "COALESCE(data_scanned_remote_storage_mb, 0)" in sql
@@ -387,7 +396,7 @@ def test_fabric_metrics_empty_none_coalesce_and_time_filter(fabric):
     assert log[0][1] == ("2026-12-23 09:00:00", "r1")
 
 
-# --- Shared helpers, timeout, cancel, redaction, DuckDB -------------------------------------------------
+# --- Shared helpers, timeout, redaction, DuckDB -------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -405,8 +414,6 @@ def test_fabric_metrics_empty_none_coalesce_and_time_filter(fabric):
     ],
 )
 def test_redact_secrets_masks_known_patterns(raw, secret):
-    from harness.adapters.base import redact_secrets
-
     redacted = redact_secrets(raw)
     assert secret not in redacted and "[REDACTED]" in redacted
 
@@ -437,16 +444,13 @@ def test_retry_idempotent_retries_transient_only(monkeypatch):
     assert calls["n"] == 1
 
 
-def test_duckdb_explain_uses_non_executing_explain_for_dml_and_cancel(duck):
+def test_duckdb_explain_uses_non_executing_explain_for_dml(duck):
     seen = []
 
     class SpyDB:
         def execute(self, sql):
             seen.append(sql)
             return SimpleNamespace(fetchall=lambda: [("k", "plan text")])
-
-        def interrupt(self):
-            seen.append("INTERRUPT")
 
     saved = duck._db
     duck._db = SpyDB()
@@ -455,13 +459,11 @@ def test_duckdb_explain_uses_non_executing_explain_for_dml_and_cancel(duck):
         assert seen[-1].startswith("EXPLAIN ") and not seen[-1].startswith("EXPLAIN ANALYZE")
         assert duck.explain("SELECT 1")[1] == "txt"
         assert seen[-1].startswith("EXPLAIN ANALYZE ")
-        duck.cancel()
-        assert "INTERRUPT" in seen
     finally:
         duck._db = saved
 
 
-def test_snowflake_timeout_forwarding_and_cancel(snowflake):
+def test_snowflake_timeout_forwarding(snowflake):
     seen = {}
 
     class TimeoutCursor(Cursor):
@@ -470,25 +472,12 @@ def test_snowflake_timeout_forwarding_and_cancel(snowflake):
             return super().execute(sql, *params)
 
     log = []
-    snowflake._db = SimpleNamespace(
-        cursor=lambda: TimeoutCursor({}, log), cancel=lambda: log.append(("CANCEL", ())), close=lambda: None
-    )
+    snowflake._db = SimpleNamespace(cursor=lambda: TimeoutCursor({}, log), close=lambda: None)
     snowflake.execute("SELECT 1", timeout_s=42)
     assert seen["timeout"] == 42
-    snowflake.cancel("q-123")
-    assert "SYSTEM$CANCEL_QUERY" in log[-1][0]
-    snowflake.cancel()
-    assert ("CANCEL", ()) in log
 
 
-def test_databricks_cancel_and_redacted_dbu_error(databricks, capsys):
-    cancelled = []
-    databricks._client = SimpleNamespace(
-        statement_execution=SimpleNamespace(cancel_execution=lambda sid: cancelled.append(sid))
-    )
-    databricks.cancel("stmt-9")
-    assert cancelled == ["stmt-9"]
-
+def test_databricks_redacted_dbu_error(databricks, capsys):
     secret = "dapi0123456789abcdef01234567"
     attach(
         databricks,
@@ -568,3 +557,479 @@ def test_fabric_timeout_save_restore_redaction_and_single_list_upload(monkeypatc
     fabric.upload(tmp_path, "1m")
     assert calls["list"] == 1 and calls["closed"] is True
     assert len(calls["upload"]) == 1 and calls["upload"][0].endswith("b.parquet")
+
+
+# --- Timeouts and interrupts ----------------------------------------------------------------------------
+
+
+def test_adapters_have_no_cancel():
+    """Each adapter stops its own statement when an interrupt unwinds through it."""
+    for kind in (Adapter, DuckDBAdapter, SnowflakeAdapter, DatabricksAdapter, FabricAdapter):
+        assert not hasattr(kind, "cancel")
+
+
+def test_databricks_timeout_is_set_and_reset_around_the_statement(databricks):
+    log = attach(databricks, {"BROKEN": RuntimeError("syntax error")})
+    databricks.execute("SELECT 1", timeout_s=30)
+    with pytest.raises(RuntimeError, match="syntax error"):
+        databricks.execute("BROKEN", timeout_s=30)
+    databricks.execute("SELECT 2")
+    around = ["SET STATEMENT_TIMEOUT = 30", "RESET STATEMENT_TIMEOUT"]
+    assert [sql for sql, _ in log] == [
+        around[0],
+        "SELECT 1",
+        around[1],
+        around[0],
+        "BROKEN",
+        around[1],
+        "SELECT 2",
+    ]
+
+
+def test_databricks_timeout_statements_are_not_measured(databricks):
+    class SlowSet(Cursor):
+        def execute(self, sql, *params):
+            if "STATEMENT_TIMEOUT" in sql:
+                time.sleep(0.2)
+            super().execute(sql, *params)
+
+    databricks._db = SimpleNamespace(cursor=lambda: SlowSet({}, []))
+    assert databricks.execute("SELECT 1", timeout_s=30).client_ms < 150
+
+
+@pytest.mark.parametrize("bad", [0, -1, 172_801, 1.5, True])
+def test_databricks_refuses_a_timeout_it_cannot_set(databricks, bad):
+    log = attach(databricks, {})
+    with pytest.raises(ValueError, match="172800"):
+        databricks.execute("SELECT 1", timeout_s=bad)
+    assert not log
+
+
+def test_databricks_failed_reset_keeps_the_result_and_is_repeated(databricks):
+    script = {"RESET": RuntimeError("busy")}
+    log = attach(databricks, script)
+    databricks.execute("SELECT 1", timeout_s=30)
+    script.clear()
+    databricks.execute("SELECT 2")
+    assert [sql for sql, _ in log][-2:] == ["RESET STATEMENT_TIMEOUT", "SELECT 2"]
+
+
+@pytest.mark.parametrize(("error", "cancels"), [(KeyboardInterrupt(), 1), (RuntimeError("bad"), 0)])
+def test_databricks_cancels_once_before_closing_on_interrupt(databricks, error, cancels):
+    events = []
+
+    class SpyCursor(Cursor):
+        def cancel(self):
+            events.append("cancel")
+            raise RuntimeError("cancel failed")  # must not hide the interrupt
+
+        def __exit__(self, *_):
+            events.append("close")
+
+    databricks._db = SimpleNamespace(cursor=lambda: SpyCursor({"SELECT": error}, []))
+    with pytest.raises(type(error)):
+        databricks.execute("SELECT 1")
+    assert events == ["cancel"] * cancels + ["close"]
+
+
+@pytest.fixture
+def local(tmp_path):
+    with DuckDBAdapter({"database": str(tmp_path / "t.duckdb"), "threads": 1}) as adapter:
+        yield adapter
+
+
+def test_duckdb_timeout_stops_the_query_and_leaves_the_connection_usable(local):
+    endless = "SELECT COUNT(*) FROM range(10000000) a, range(100000) b WHERE hash(a.range + b.range) % 7 = 1"
+    before, started = threading.active_count(), time.monotonic()
+    with pytest.raises(TimeoutError, match="timed out after 1 s"):
+        local.execute(endless, timeout_s=1)
+    assert time.monotonic() - started < 20
+    assert threading.active_count() == before
+    assert local.execute("SELECT 1", timeout_s=5).rows == [(1,)]
+    assert threading.active_count() == before
+
+
+class BlockingCursor:
+    """Blocks in execute, as ODBC does, until another thread cancels it."""
+
+    description = None
+
+    def __init__(self, events):
+        self.events, self.cancelled = events, threading.Event()
+
+    def execute(self, sql, *params):
+        self.events.append(("execute", threading.current_thread() is threading.main_thread()))
+        self.cancelled.wait(20)
+        self.events.append("stopped")
+        raise RuntimeError("operation cancelled")
+
+    def cancel(self):
+        self.events.append("cancel")
+        self.cancelled.set()
+
+    def close(self):
+        self.events.append("close")
+
+
+def interrupt_when_waiting(monkeypatch, events):
+    """Raise KeyboardInterrupt in the main thread's join, where a signal handler would raise it."""
+    real = threading.Thread.join
+
+    def join(self, timeout=None):
+        if ("execute", False) in events and "interrupted" not in events:
+            events.append("interrupted")
+            raise KeyboardInterrupt
+        real(self, timeout)
+
+    monkeypatch.setattr(threading.Thread, "join", join)
+
+
+def test_fabric_interrupt_cancels_and_waits_for_the_statement(monkeypatch, fabric):
+    events = []
+    fabric._db = SimpleNamespace(timeout=7, cursor=lambda: BlockingCursor(events), close=lambda: events.append("db"))
+    interrupt_when_waiting(monkeypatch, events)
+    with pytest.raises(KeyboardInterrupt):
+        fabric.execute("SELECT 1", timeout_s=30)
+    assert events == [("execute", False), "interrupted", "cancel", "stopped", "close"]
+    assert fabric._db.timeout == 7
+    fabric.close()
+    assert events[-1] == "db"
+
+
+def test_fabric_leaves_a_statement_that_will_not_stop(monkeypatch, fabric):
+    """Closing a handle that another thread is still using can crash the driver."""
+    from harness.adapters import fabric as fabric_mod
+
+    events, release = [], threading.Event()
+
+    class Stuck(BlockingCursor):
+        def execute(self, sql, *params):
+            self.events.append(("execute", False))
+            release.wait(20)
+
+        def nextset(self):
+            return False
+
+    monkeypatch.setattr(fabric_mod, "CANCEL_WAIT_SECONDS", 0.3)
+    fabric._db = SimpleNamespace(cursor=lambda: Stuck(events), close=lambda: events.append("db"))
+    interrupt_when_waiting(monkeypatch, events)
+    with pytest.raises(KeyboardInterrupt):
+        fabric.execute("SELECT 1")
+    fabric.close()
+    release.set()
+    assert "cancel" in events and "close" not in events and "db" not in events
+
+
+def test_fabric_worker_adds_little_to_the_measured_time(fabric):
+    attach(fabric, {"SELECT": (["a"], [(1,)])})
+    times = sorted(fabric.execute("SELECT 1").client_ms for _ in range(50))
+    assert times[25] < 20
+
+
+# --- Checks before billable work ------------------------------------------------------------------------
+
+OURS = "lakehouse-query-cost-benchmark"
+WAREHOUSE_COLUMNS = ["name", "size", "comment", "resource_monitor"]
+
+
+def warehouse(size="X-Small", comment=OURS, monitor="WH_MONITOR"):
+    return WAREHOUSE_COLUMNS, [("WH", size, comment, monitor)]
+
+
+def test_other_platforms_have_nothing_to_check(fabric, databricks, local):
+    for adapter in (fabric, databricks, local):
+        assert adapter.preflight() is None
+        assert adapter.preflight([Variant("baseline", "s")]) is None
+
+
+@pytest.mark.parametrize(
+    ("reply", "match"),
+    [
+        (warehouse(comment=""), "comment"),
+        (warehouse(comment="finance"), "comment"),
+        (warehouse(size="Large"), "Large"),
+        ((WAREHOUSE_COLUMNS, []), "does not exist"),
+    ],
+)
+def test_snowflake_preflight_refuses_the_wrong_warehouse(snowflake, reply, match):
+    attach(snowflake, {"SHOW WAREHOUSES": reply})
+    with pytest.raises(RuntimeError, match=match):
+        snowflake.preflight()
+
+
+@pytest.mark.parametrize("monitor", [None, "null", ""])
+def test_snowflake_preflight_warns_without_a_monitor(snowflake, capsys, monitor):
+    """An admin may have run setup.sql, and this role may not see monitors. So it warns and carries on."""
+    log = attach(snowflake, {"SHOW WAREHOUSES": warehouse(monitor=monitor)})
+    snowflake.preflight()
+    assert "resource monitor" in capsys.readouterr().out
+    assert all(sql.startswith("SHOW") for sql, _ in log)
+    attach(snowflake, {"SHOW WAREHOUSES": warehouse()})
+    snowflake.preflight()
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("rows", "ok"), [([("ORDERS", 100)], True), ([("ORDERS", "100")], True), ([("ORDERS", 40)], False), ([], False)]
+)
+def test_snowflake_preflight_waits_for_search_optimization(snowflake, rows, ok):
+    script = {"SHOW WAREHOUSES": warehouse(), "SHOW TABLES": (["name", "search_optimization_progress"], rows)}
+    log = attach(snowflake, script)
+    variants = [Variant("baseline", "DB.baseline_1m"), Variant("search_optimization", "DB.search_optimization_1m")]
+    snowflake.preflight(variants[:1])
+    assert not any("SHOW TABLES" in sql for sql, _ in log)
+    if ok:
+        snowflake.preflight(variants)
+    else:
+        with pytest.raises(RuntimeError, match="search_optimization_progress"):
+            snowflake.preflight(variants)
+    assert log[-1][0] == "SHOW TABLES LIKE 'ORDERS' IN SCHEMA DB.search_optimization_1m"
+
+
+def test_snowflake_setup_applies_a_changed_quota_to_its_own_monitor_only(snowflake, capsys):
+    snowflake.config["credit_quota"] = 25
+    statements = render(ROOT / "platforms/snowflake/setup.sql", **snowflake.script_values())
+    [alter] = [sql for sql in statements if sql.startswith("ALTER RESOURCE MONITOR")]
+    assert alter == "ALTER RESOURCE MONITOR WH_MONITOR SET CREDIT_QUOTA = 25"
+
+    log = attach(snowflake, {"SHOW WAREHOUSES": warehouse()})
+    snowflake.execute(alter)
+    assert log[-1][0] == alter
+
+    log = attach(snowflake, {"SHOW WAREHOUSES": warehouse(monitor="COMPANY_MONITOR")})
+    snowflake.execute(alter)
+    assert alter not in [sql for sql, _ in log] and "quota" in capsys.readouterr().out
+
+    log = attach(snowflake, {"SHOW WAREHOUSES": warehouse(comment="finance")})
+    with pytest.raises(RuntimeError, match="comment"):
+        snowflake.execute(alter)
+    assert alter not in [sql for sql, _ in log]
+
+
+@pytest.mark.parametrize(
+    ("rows", "ok"), [([], True), ([(OURS,)], True), ([(None,)], False), ([("team files",)], False)]
+)
+def test_databricks_verify_ownership_reads_the_schema_comment(databricks, rows, ok):
+    log = attach(databricks, {"information_schema.schemata": (["comment"], rows)})
+    if ok:
+        databricks.verify_benchmark_owned()
+    else:
+        with pytest.raises(RuntimeError, match="refusing full teardown"):
+            databricks.verify_benchmark_owned()
+    assert "bench_files" in log[0][0] and "main" in log[0][0]
+
+
+def test_ownership_that_cannot_be_confirmed_is_refused(fabric):
+    with pytest.raises(RuntimeError, match="refusing"):
+        fabric.verify_benchmark_owned()
+
+
+def test_fabric_warnings_and_reminders(fabric, snowflake):
+    names = {"warehouse": "wh", "lakehouse": "lh"}
+    assert "every user" in fabric.setup_warning.format(**names) and "dedicated" in fabric.setup_warning
+    reminders = "\n".join(fabric.teardown_reminders).format(**names)
+    assert "Files/bench" in reminders and "capacity" in reminders
+    assert "ALTER DATABASE [wh] SET RESULT_SET_CACHING ON;" in reminders
+    assert snowflake.setup_warning is None and snowflake.teardown_reminders == ()
+
+
+def test_fabric_teardown_needs_only_the_scale():
+    assert render(ROOT / "platforms/fabric/teardown.sql", scale="1m")
+
+
+# --- Uploads --------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def two_tables(tmp_path):
+    for name in ("customers", "orders"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "a.parquet").write_bytes(b"1234")
+    return tmp_path
+
+
+def test_snowflake_refuses_unexpected_remote_files_before_uploading(snowflake, two_tables):
+    names = ["parquet/1m/orders/a.parquet", "parquet/1m/orders/old.parquet", "parquet/1m/orders/x/a.parquet"]
+    log = attach(snowflake, {"1m/orders/": (["name", "size"], [(name, 4) for name in names])})
+    with pytest.raises(RuntimeError, match=r"orders/old\.parquet, orders/x/a\.parquet"):
+        snowflake.upload(two_tables, "1m")
+    assert all(sql.startswith("LIST") for sql, _ in log)
+
+
+def test_databricks_refuses_unexpected_remote_files_before_uploading(databricks, two_tables):
+    uploads = []
+    remote = {"orders": ["a.parquet", "old.parquet", "_SUCCESS"], "customers": []}
+    databricks._client = SimpleNamespace(
+        files=SimpleNamespace(
+            create_directory=lambda _path: None,
+            list_directory_contents=lambda path: [
+                SimpleNamespace(name=name, file_size=4) for name in remote[path.rsplit("/", 1)[1]]
+            ],
+            upload_from=lambda path, *_a, **_k: uploads.append(path),
+        )
+    )
+    with pytest.raises(RuntimeError, match=r"orders/old\.parquet") as error:
+        databricks.upload(two_tables, "1m")
+    assert not uploads and "_SUCCESS" not in str(error.value)
+    remote["orders"].remove("old.parquet")
+    databricks.upload(two_tables, "1m")
+    assert [path.rsplit("/", 2)[1] for path in uploads] == ["customers"]
+
+
+def test_fabric_refuses_unexpected_remote_files_before_uploading(monkeypatch, fabric, two_tables):
+    datalake = pytest.importorskip("azure.storage.filedatalake")
+    uploads = []
+
+    class FakeService:
+        def __init__(self, *_a, **_k): ...
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_): ...
+        def get_file_system_client(self, _workspace):
+            return self
+
+        def get_paths(self, path, recursive):
+            names = ["a.parquet", "old.parquet"] if path.endswith("orders") else []
+            return [SimpleNamespace(name=f"{path}/{n}", content_length=4, is_directory=False) for n in names]
+
+        def get_file_client(self, path):
+            return SimpleNamespace(upload_data=lambda *_a, **_k: uploads.append(path))
+
+    monkeypatch.setattr(datalake, "DataLakeServiceClient", FakeService)
+    fabric.config.update({"workspace_id": "ws", "lakehouse_id": "lh"})
+    with pytest.raises(RuntimeError, match=r"orders/old\.parquet"):
+        fabric.upload(two_tables, "1m")
+    assert not uploads
+
+
+# --- Redaction ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "secret"),
+    [
+        ('{"access_token": "tok_abc_123", "expires_in": 3600}', "tok_abc_123"),
+        ('{"client_secret":"s3cr3t~value"}', "s3cr3t~value"),
+        ('{\\"password\\": \\"hunter two\\"}', "hunter two"),
+        ('{"password": "a\\"b c"}', "b c"),
+        ('{"token": "tok_xyz_999"}', "tok_xyz_999"),
+        ("password: hunter2", "hunter2"),
+        ("client_secret=abc~123", "abc~123"),
+        ("Authorization: Basic YTpi", "YTpi"),
+        ("sent header Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA"),
+        ("Server=s;PWD={my;pa ss}}word};UID=u", "pa ss"),
+        ("PWD={cut off he", "off he"),
+        ("PWD='two words';UID=u", "two words"),
+        ("Login failed for user jane.doe+x@example.co.uk.", "jane.doe"),
+        ("tenant 72f988bf-86f1-41af-91ab-2d7cd011db47 not found", "72f988bf"),
+    ],
+)
+def test_redact_secrets_masks_more_forms(raw, secret):
+    redacted = redact_secrets(raw)
+    assert secret not in redacted and "[REDACTED]" in redacted
+    assert redact_secrets(redacted) == redacted
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "SQL compilation error: syntax error line 1 at position 7 unexpected token: 'FROM'",
+        "Object 'DB.BASELINE_1M.ORDERS' does not exist or not authorized. SELECT a FROM @DB.files.parquet/1m/orders/",
+        "Password authentication failed. Basic authentication is not supported; basic requirements apply",
+        "Conversion failed when converting '2025-12-30 05:29:59.000000' in SUM(CAST(quantity AS BIGINT))",
+        "SELECT @@VERSION, DATEADD(HOUR, -1, '2026-12-23T10:00:00+00:00'::TIMESTAMP_TZ)",
+    ],
+)
+def test_redact_secrets_leaves_ordinary_errors_alone(text):
+    assert redact_secrets(text) == text
+
+
+def test_redact_is_fast_on_long_text():
+    started = time.perf_counter()
+    redact_secrets("a" * 200_000 + " " + "ab.cd-" * 30_000)
+    assert time.perf_counter() - started < 2
+
+
+def test_adapters_mask_their_own_private_values(databricks, snowflake):
+    fabric = FabricAdapter(
+        {
+            "server": "abc123xyz.datawarehouse.fabric.microsoft.com",
+            "warehouse": "wh",
+            "workspace_id": "my-workspace",
+            "lakehouse_id": "lh",
+        }
+    )
+    text = fabric.redact("cannot open ABC123XYZ.datawarehouse.fabric.microsoft.com,1433 for my-workspace; see lh, wh")
+    assert text == "cannot open [REDACTED],1433 for [REDACTED]; see lh, wh"
+    assert fabric.redact("host abc123xyz") == "host [REDACTED]"
+
+    databricks._warehouse_id = databricks.config["warehouse_id"] = "0123456789abcdef"
+    databricks._host = "adb-12345.6.azuredatabricks.net"
+    text = databricks.redact("https://adb-12345.6.azuredatabricks.net/sql/1.0/warehouses/0123456789abcdef in main")
+    assert text == "https://[REDACTED]/sql/1.0/warehouses/[REDACTED] in main"
+
+    snowflake._db = SimpleNamespace(account="myorg-acct1", user="JANEDOE", host="myorg-acct1.snowflakecomputing.com")
+    text = snowflake.redact("JANEDOE at myorg-acct1.snowflakecomputing.com (MYORG-ACCT1) cannot use WH; password=x")
+    assert text == "[REDACTED] at [REDACTED] ([REDACTED]) cannot use WH; password=[REDACTED]"
+    assert SnowflakeAdapter({"warehouse": "WH"}).redact("no connection yet") == "no connection yet"
+
+
+def test_fabric_errors_hide_the_server_name():
+    fabric = FabricAdapter({"server": "abc123xyz.datawarehouse.fabric.microsoft.com", "warehouse": "wh"})
+    attach(fabric, {"SELECT": ValueError("no route to abc123xyz.datawarehouse.fabric.microsoft.com")})
+    with pytest.raises(ValueError, match=r"no route to \[REDACTED\]"):
+        fabric.execute("SELECT 1")
+
+
+# --- Other fixes ----------------------------------------------------------------------------------------
+
+
+def test_databricks_literals_escape_backslashes():
+    from harness.adapters.databricks import _sql_literal
+
+    assert _sql_literal("a\\' OR 1=1") == "'a\\\\'' OR 1=1'"
+
+
+def test_fabric_explain_never_changes_connection_between_on_and_off(monkeypatch, fabric):
+    """A token refresh opens a new connection. There SHOWPLAN is off, and the statement would really run."""
+    from harness.adapters import fabric as fabric_mod
+
+    connections, clock = [], iter(range(1000, 100_000, 1000))
+    monkeypatch.setattr(fabric_mod.time, "time", lambda: next(clock))
+    fabric._credential = SimpleNamespace(get_token=lambda _scope: SimpleNamespace(token="t", expires_on=0))
+
+    def open_connection(_token):
+        connections.append([])
+        log = connections[-1]
+        return SimpleNamespace(cursor=lambda: Cursor({"SELECT": (["plan"], [("<xml/>",)])}, log), close=lambda: None)
+
+    monkeypatch.setattr(fabric, "_open_connection", open_connection)
+    assert fabric.explain("SELECT 1") == ("<xml/>", "sqlplan")
+    assert [[sql for sql, _ in log] for log in connections] == [
+        ["SET SHOWPLAN_XML ON", "SELECT 1", "SET SHOWPLAN_XML OFF"]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("setting", "accelerated", "reported", "message"),
+    [
+        (False, 0, True, ""),
+        (False, None, True, ""),
+        (False, 1, False, "accelerated"),
+        (True, 0, False, "query_acceleration"),
+        (None, 0, False, "query_acceleration"),
+    ],
+)
+def test_fabric_reports_a_cost_only_without_query_acceleration(fabric, capsys, setting, accelerated, reported, message):
+    if setting is not None:
+        fabric.config["query_acceleration"] = setting
+    rows = [("r1", 2000, 3_600_000, 0, accelerated, 1.0), ("r2", 2000, 3_600_000, 0, 0, 1.0)]
+    log = attach(fabric, {"exec_requests_history": (["label"], rows)})
+    found = fabric.metrics(["r1", "r2"], "2026-12-23T10:00:00+00:00")
+    assert "is_accelerated" in log[0][0]
+    # Once acceleration is on in a workspace, every query there is billed at the higher rate.
+    assert [found[r].metered_units is not None for r in ("r1", "r2")] == [reported, reported]
+    assert found["r1"].server_ms == 2000
+    output = capsys.readouterr().out
+    assert message in output and bool(output) is bool(message)
