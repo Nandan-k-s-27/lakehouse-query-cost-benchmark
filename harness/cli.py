@@ -8,21 +8,52 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pyarrow as pa
 
-from generator.generate import CONTROL_KEY, generate
+from generator.generate import CONTROL_KEY, Scale, generate
 from harness import adapters
 from harness.adapters.base import Adapter
 from harness.answers import ExpectedAnswers
 from harness.config import load_config, public_context
 from harness.report import build_summary, load_sessions
-from harness.runner import MEASURED_RUNS, CsvLog, Run, collect, read_csv, run_session, utc_now
-from harness.sqlfiles import PLATFORMS, QUERY_IDS, ROOT, Platform, Variant, load_platform, query_sql, render, scale_name
+from harness.runner import (
+    MEASURED_RUNS,
+    CsvLog,
+    ResumeError,
+    Run,
+    StoredSession,
+    check_same,
+    collect,
+    load_resume,
+    read_csv,
+    run_session,
+    schedule,
+    session_settings,
+    settle,
+    steps_to_resume,
+    utc_now,
+)
+from harness.sqlfiles import (
+    PLATFORMS,
+    QUERY_IDS,
+    ROOT,
+    Platform,
+    Variant,
+    load_platform,
+    query_sql,
+    render,
+    scale_name,
+    template_statements,
+)
 
 RESULTS = ROOT / "results"
+# Same limit as harness/adapters/databricks.py, checked here so that a bad --timeout costs no connection.
+LONGEST_TIMEOUT_SECONDS = {"databricks": 172_800}
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -71,14 +102,18 @@ def open_platform(name: str, orders: int) -> tuple[Platform, dict, Adapter]:
     config = load_config(name)
     if name == "duckdb":
         config = {"database": str(data_folder(orders) / "bench.duckdb"), **config}
-    return load_platform(name, orders, config), config, adapters.create(name, config)
+    try:
+        platform = load_platform(name, orders, config)
+    except KeyError as error:  # a schema name needs a config value that is not there
+        raise SystemExit(f"[{name}] in the config needs {error.args[0]}") from None
+    return platform, config, adapters.create(name, config)
 
 
 def teardown_values(platform_name: str, config: dict, orders: int) -> dict[str, str]:
     required = {
         "snowflake": ("database", "warehouse"),
         "databricks": ("catalog",),
-        "fabric": (),
+        "fabric": ("warehouse", "lakehouse"),
     }.get(platform_name, ())
     missing = [key for key in required if key not in config]
     if missing:
@@ -89,11 +124,31 @@ def teardown_values(platform_name: str, config: dict, orders: int) -> dict[str, 
     return values
 
 
+def adapter_text(text: str, config: dict) -> str:
+    """Fill in the {warehouse}-style names of a warning or reminder."""
+    try:
+        return text.format_map(config)
+    except KeyError as error:
+        raise SystemExit(f"the config needs {error.args[0]}") from None
+
+
+@contextmanager
+def refusals_in_one_line(adapter: Adapter) -> Iterator[None]:
+    """Adapters refuse unsafe work with RuntimeError. That is an answer for the user, not a crash."""
+    try:
+        yield
+    except RuntimeError as error:
+        raise SystemExit(adapter.redact(str(error))) from None
+
+
 def read_manifest(orders: int) -> dict:
     path = data_folder(orders) / "parquet" / "manifest.json"
     if not path.exists():
         raise SystemExit(f"{path} is missing. Run `bench generate --orders {scale_name(orders)}` first.")
-    return json.loads(path.read_text("utf-8"))
+    manifest = json.loads(path.read_text("utf-8"))
+    if manifest["orders"] != orders:  # two sizes can share a folder name: 100,500 orders are also "100k"
+        raise SystemExit(f"{path} holds {manifest['orders']:,} orders, not the {orders:,} that were asked for")
+    return manifest
 
 
 def manifest_differences(ours: dict, published: dict) -> list[str]:
@@ -114,6 +169,15 @@ def manifest_differences(ours: dict, published: dict) -> list[str]:
     return problems
 
 
+def require_published_data(manifest: dict, orders: int) -> None:
+    """Stop when this size has published fingerprints and the local files are not that data set."""
+    published = RESULTS / "expected" / scale_name(orders) / "manifest.json"
+    if published.exists():
+        drift = manifest_differences(manifest, json.loads(published.read_text("utf-8")))
+        if drift:
+            raise SystemExit("local data does not match the published manifest:\n" + "\n".join(drift))
+
+
 def verify(adapter: Adapter, schema: str, manifest: dict) -> list[str]:
     """Compare every loaded table with the generator's control totals."""
     problems = []
@@ -125,11 +189,12 @@ def verify(adapter: Adapter, schema: str, manifest: dict) -> list[str]:
             columns += ["SUM(CAST(quantity AS BIGINT))", "MIN(order_ts)", "MAX(order_ts)"]
         row = adapter.execute(f"SELECT {', '.join(columns)} FROM {schema}.{table}").rows[0]
         for name, value in zip(names, row, strict=True):
-            actual = (
-                value.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
-                if isinstance(value, datetime)
-                else int(value)
-            )
+            if value is None:  # an empty table has no sum, minimum or maximum
+                actual = None
+            elif isinstance(value, datetime):
+                actual = value.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
+            else:
+                actual = int(value)
             if actual != control[name]:
                 problems.append(f"{schema}.{table}: {name} is {actual}, expected {control[name]}")
     return problems
@@ -144,62 +209,79 @@ def build(adapter: Adapter, platform: Platform, variant: Variant, orders: int, c
         "schema": variant.schema,
         "baseline": platform.variants[platform.baseline].schema,
     }
+    script = ROOT / "platforms" / platform.name / variant.script
+    # The log is published, so it holds the statement with placeholder names instead of paths and database names.
+    steps = list(zip(render(script, platform=platform.name, **values), template_statements(script), strict=True))
+    context = {
+        "session": session,
+        "kind": "build",
+        "platform": platform.name,
+        "status": "running",
+        "started_at": started.isoformat(timespec="seconds"),
+        "orders": orders,
+        "variants": {variant.name: variant.compare_to},
+        **adapter.context(),
+        **public_context(config),
+    }
+
+    def save_context(status: str) -> None:
+        context["status"] = status
+        _atomic_write_text(out / f"{session}.context.json", json.dumps(context, indent=2) + "\n")
+
     out.mkdir(parents=True, exist_ok=True)
-    log = CsvLog(out / f"{session}.runs.csv", Run)
-    status = "failed"
-    try:
-        for number, sql in enumerate(
-            render(ROOT / "platforms" / platform.name / variant.script, platform=platform.name, **values), start=1
-        ):
-            run_id, began = f"{session}-{number:04d}", utc_now()
-            result = adapter.execute(sql, run_id)
-            summary = " ".join(sql.split())[:80]
-            log.write(
-                Run(
-                    run_id,
-                    variant.name,
-                    f"S{number:02d}",
-                    "build",
-                    0,
-                    began,
-                    result.statement_id,
-                    round(result.client_ms, 3),
-                    None,
-                    "ok",
-                    summary,
-                )
-            )
-            print(f"  {result.client_ms / 1000:8.2f} s  {summary}", flush=True)
-        status = "ok"
-    finally:
-        log.close()
-        _atomic_write_text(
-            out / f"{session}.context.json",
-            json.dumps(
-                {
-                    "session": session,
-                    "kind": "build",
-                    "platform": platform.name,
-                    "status": status,
-                    "started_at": started.isoformat(timespec="seconds"),
-                    "orders": orders,
-                    "variants": {variant.name: variant.compare_to},
-                    **adapter.context(),
-                    **public_context(config),
-                },
-                indent=2,
-            )
-            + "\n",
-        )
+    with CsvLog(out / f"{session}.runs.csv", Run) as log:
+        save_context("running")
+        status = "failed"
+        try:
+            for number, (sql, template) in enumerate(steps, start=1):
+                run_id, began = f"{session}-{number:04d}", utc_now()
+                summary = " ".join(template.split())[:80]
+                statement_id, client_ms, answer = "", None, "error"
+                try:
+                    result = adapter.execute(sql, run_id)
+                    statement_id, client_ms, answer = result.statement_id, round(result.client_ms, 3), "ok"
+                except BaseException as error:
+                    summary = f"{type(error).__name__}: {summary}"  # the message itself may name private objects
+                    raise
+                finally:
+                    log.write(
+                        Run(
+                            run_id,
+                            variant.name,
+                            f"S{number:02d}",
+                            "build",
+                            0,
+                            began,
+                            statement_id,
+                            client_ms,
+                            None,
+                            answer,
+                            summary,
+                        )
+                    )
+                print(f"  {client_ms / 1000:8.2f} s  {summary}", flush=True)
+            status = "ok"
+        finally:
+            save_context(status)
 
 
 def pick_variants(platform: Platform, names: str | None) -> list[Variant]:
     if not names:
         return [v for v in platform.variants.values() if not v.manual]
-    unknown = set(names.split(",")) - set(platform.variants)
+    chosen = list(dict.fromkeys(names.split(",")))  # a design named twice would double its runs
+    unknown = set(chosen) - set(platform.variants)
     if unknown:
         raise SystemExit(f"unknown design {', '.join(sorted(unknown))}; choose from {', '.join(platform.variants)}")
-    return [platform.variants[name] for name in names.split(",")]
+    return [platform.variants[name] for name in chosen]
+
+
+def pick_queries(names: str | None) -> list[str] | None:
+    if not names:
+        return None
+    unknown = [q for q in names.split(",") if q not in QUERY_IDS]
+    if unknown:
+        raise SystemExit(f"unknown query {', '.join(unknown)}; choose from {', '.join(QUERY_IDS)}")
+    return [q for q in QUERY_IDS if q in names.split(",")]
 
 
 # --- commands -------------------------------------------------------------------------------------------
@@ -210,7 +292,14 @@ def cmd_generate(args: argparse.Namespace) -> None:
         raise SystemExit("--workers must be at least 1")
     chunks = args.chunks or max(10, args.orders // 1_000_000)
     out = data_folder(args.orders) / "parquet"
-    manifest = generate(out, args.orders, chunks, args.workers)
+    try:
+        Scale(args.orders, chunks)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    try:
+        manifest = generate(out, args.orders, chunks, args.workers)
+    except FileExistsError as error:
+        raise SystemExit(str(error)) from None
     for name, table in manifest["tables"].items():
         print(f"{name:<17} {table['rows']:>13,} rows  {table['files']:>4} files  {table['bytes'] / 1e6:>9,.1f} MB")
     print(f"written to {out}")
@@ -230,10 +319,15 @@ def cmd_load(args: argparse.Namespace) -> None:
     with adapter:
         setup = ROOT / "platforms" / args.platform / "setup.sql"
         if setup.exists() and not args.skip_setup:
-            for sql in render(setup, platform=args.platform, **adapter.script_values()):
-                adapter.execute(sql)
-        print("uploading files", flush=True)
-        adapter.upload(data_folder(args.orders) / "parquet", scale_name(args.orders))
+            if adapter.setup_warning:
+                print(f"WARNING: {adapter_text(adapter.setup_warning, config)}", flush=True)
+            with refusals_in_one_line(adapter):
+                for sql in render(setup, platform=args.platform, **adapter.script_values()):
+                    adapter.execute(sql)
+        with refusals_in_one_line(adapter):
+            adapter.preflight()
+            print("uploading files", flush=True)
+            adapter.upload(data_folder(args.orders) / "parquet", scale_name(args.orders))
         problems = []
         for variant in variants:
             if variant.script:
@@ -250,6 +344,7 @@ def cmd_expected(args: argparse.Namespace) -> None:
     schema = platform.variants[platform.baseline].schema
     answers = ExpectedAnswers(RESULTS / "expected" / scale_name(args.orders))
     manifest = read_manifest(args.orders)
+    require_published_data(manifest, args.orders)
     with adapter:
         problems = verify(adapter, schema, manifest)
         if problems:
@@ -274,29 +369,60 @@ def cmd_expected(args: argparse.Namespace) -> None:
     _atomic_write_text(answers.folder / "manifest.json", json.dumps(manifest, indent=2) + "\n")
 
 
+def run_options(
+    args: argparse.Namespace, platform: Platform, stored: StoredSession | None
+) -> tuple[list[Variant], list[str], int, int | None, int | None]:
+    """Designs, queries, measured runs, seed and timeout. A resumed session supplies what was not given."""
+    old = stored.context if stored else None
+    if old:
+        check_same(old, {"platform": platform.name, "orders": args.orders})
+    chosen = {v.name: v.compare_to for v in pick_variants(platform, args.variants)}
+    names = settle(old, "variants", chosen if args.variants else None, chosen)
+    return (
+        pick_variants(platform, ",".join(names)),
+        settle(old, "queries", pick_queries(args.queries), list(QUERY_IDS)),
+        settle(old, "measured_runs", args.runs, MEASURED_RUNS),
+        settle(old, "order_seed", args.seed, None),
+        settle(old, "timeout_s", args.timeout, None),
+    )
+
+
 def cmd_run(args: argparse.Namespace) -> None:
-    if args.runs < 1:
+    try:
+        _run(args)
+    except ResumeError as error:
+        raise SystemExit(f"cannot resume {args.resume}: {error}") from None
+
+
+def _run(args: argparse.Namespace) -> None:
+    if args.runs is not None and args.runs < 1:
         raise SystemExit("--runs must be at least 1")
     if args.timeout is not None and args.timeout <= 0:
         raise SystemExit("--timeout must be a positive number of seconds")
+    longest = LONGEST_TIMEOUT_SECONDS.get(args.platform)
+    if args.timeout and longest and args.timeout > longest:
+        raise SystemExit(f"--timeout can be at most {longest} seconds on {args.platform}")
     platform, config, adapter = open_platform(args.platform, args.orders)
-    variants = pick_variants(platform, args.variants)
+    stored = load_resume(Path(args.resume)) if args.resume else None
+    variants, only, measured, seed, timeout_s = run_options(args, platform, stored)
     require_yes(platform, args.yes, "runs billable queries")
-    answers = ExpectedAnswers(RESULTS / "expected" / scale_name(args.orders))
-    only = args.queries.split(",") if args.queries else QUERY_IDS
-    unknown_queries = [q for q in only if q not in QUERY_IDS]
-    if unknown_queries:
-        raise SystemExit(f"unknown query {', '.join(unknown_queries)}; choose from {', '.join(QUERY_IDS)}")
-    for query in only:
-        answers.load(query)  # fail before spending anything
-    manifest = read_manifest(args.orders)
-    published = RESULTS / "expected" / scale_name(args.orders) / "manifest.json"
-    if published.exists():
-        drift = manifest_differences(manifest, json.loads(published.read_text("utf-8")))
-        if drift:
-            raise SystemExit("local data does not match the published manifest:\n" + "\n".join(drift))
     context = public_context(config) | ({"note": args.note} if args.note else {})
+    if stored:  # before connecting, because connecting can already start paid compute
+        settings = session_settings(platform, variants, args.orders, measured, seed, only, timeout_s)
+        steps_to_resume(stored, settings, context, schedule(variants, measured, seed, only))
+    answers = ExpectedAnswers(RESULTS / "expected" / scale_name(args.orders))
+    try:
+        for query in only:
+            answers.load(query)  # fail before spending anything
+    except FileNotFoundError as error:
+        raise SystemExit(str(error)) from None
+    manifest = read_manifest(args.orders)
+    require_published_data(manifest, args.orders)
     with adapter:
+        with refusals_in_one_line(adapter):
+            adapter.preflight(variants)
+        if stored:
+            check_same(stored.context, adapter.context())
         for variant in variants:
             problems = verify(adapter, variant.schema, manifest)
             if problems:
@@ -309,11 +435,11 @@ def cmd_run(args: argparse.Namespace) -> None:
             answers,
             args.out,
             context,
-            args.runs,
-            args.seed,
+            measured,
+            seed,
             only,
-            timeout_s=args.timeout,
-            resume_from=Path(args.resume) if args.resume else None,
+            timeout_s=timeout_s,
+            resume_from=stored.path if stored else None,
         )
     print(f"wrote {path}")
     bad = [r for r in read_csv(path.with_name(path.name.replace(".context.json", ".runs.csv"))) if r["answer"] != "ok"]
@@ -337,17 +463,29 @@ def cmd_collect(args: argparse.Namespace) -> None:
         paths = [p for p in paths if p.name == f"{args.session}.context.json"]
     if not paths:
         raise SystemExit(f"no {args.platform} session found in {args.out}")
+    failed = []
     with adapters.create(args.platform, load_config(args.platform)) as adapter:
         for path in paths:
-            total, timed, metered = collect(adapter, path)
-            print(f"{path.name.removesuffix('.context.json')}: {total} statements, {timed} timed, {metered} metered")
+            session = path.name.removesuffix(".context.json")
+            try:
+                total, timed, metered = collect(adapter, path)
+            except Exception as error:  # one expired or damaged session must not block the others
+                failed.append(session)
+                print(f"{session}: not collected: {adapter.redact(' '.join(str(error).split()))}")
+                continue
+            print(f"{session}: {total} statements, {timed} timed, {metered} metered")
+    if failed:
+        raise SystemExit(f"{len(failed)} of {len(paths)} sessions were not collected: {', '.join(failed)}")
 
 
 def cmd_plans(args: argparse.Namespace) -> None:
     platform, _, adapter = open_platform(args.platform, args.orders)
     require_yes(platform, args.yes, "clones tables for M1.setup and runs billable EXPLAIN statements")
+    variants = pick_variants(platform, args.variants)
     with adapter:
-        for variant in pick_variants(platform, args.variants):
+        with refusals_in_one_line(adapter):
+            adapter.preflight(variants)
+        for variant in variants:
             folder = RESULTS / "plans" / args.platform / scale_name(args.orders) / variant.name
             folder.mkdir(parents=True, exist_ok=True)
             if "M1" not in variant.skip:
@@ -357,14 +495,15 @@ def cmd_plans(args: argparse.Namespace) -> None:
             for query in QUERY_IDS:
                 if query not in variant.skip:
                     text, extension = adapter.explain(query_sql(args.platform, query, variant.schema, variant.name))
-                    (folder / f"{query}.{extension}").write_text(text.rstrip() + "\n", encoding="utf-8", newline="\n")
+                    text = adapter.redact(text).rstrip() + "\n"  # plans are published
+                    (folder / f"{query}.{extension}").write_text(text, encoding="utf-8", newline="\n")
             print(f"wrote {folder}")
 
 
 def cmd_report(args: argparse.Namespace) -> None:
     path, built = RESULTS / "summary.md", build_summary(RESULTS / "raw")
     if not args.check:
-        path.write_text(built, encoding="utf-8", newline="\n")
+        _atomic_write_text(path, built)
         print(f"wrote {path}")
         return
     committed = path.read_text("utf-8") if path.exists() else ""
@@ -379,11 +518,15 @@ def cmd_report(args: argparse.Namespace) -> None:
 
 
 def cmd_chart(args: argparse.Namespace) -> None:
-    from harness.chart import draw
+    from harness.chart import NothingToPlot, draw
 
     for session in load_sessions(RESULTS / "raw"):
         path = RESULTS / "charts" / f"{session.name}.png"
-        draw(session, path)
+        try:
+            draw(session, path)
+        except NothingToPlot as error:
+            print(f"skipped {error}")
+            continue
         print(f"wrote {path}")
 
 
@@ -408,11 +551,14 @@ def cmd_teardown(args: argparse.Namespace) -> None:
     if args.all:
         print(f"WARNING: --all removes cross-scale objects on {platform.label}, not just {scale}.")
     print("\n".join(statements))
+    for reminder in adapter.teardown_reminders:
+        print(f"REMINDER: {adapter_text(reminder, config)}")
     if not args.yes:
         raise SystemExit("nothing was removed; add --yes to run the statements above")
     with adapter:
-        if args.all and hasattr(adapter, "verify_benchmark_owned"):
-            adapter.verify_benchmark_owned()
+        if args.all:
+            with refusals_in_one_line(adapter):
+                adapter.verify_benchmark_owned()
         for sql in statements:
             adapter.execute(sql)
 
@@ -450,10 +596,10 @@ def parser() -> argparse.ArgumentParser:
     run = add("run", cmd_run, "Run the benchmark and check every answer.")
     run.add_argument("--variants", help="comma-separated designs")
     run.add_argument("--queries", help="comma-separated query ids")
-    run.add_argument("--runs", type=int, default=MEASURED_RUNS, help="measured runs per query (default: 7)")
+    run.add_argument("--runs", type=int, help=f"measured runs per query (default: {MEASURED_RUNS})")
     run.add_argument("--seed", type=int, help="fix the random order")
     run.add_argument("--timeout", type=int, help="per-query timeout in seconds")
-    run.add_argument("--resume", help="path to an interrupted session context.json to resume")
+    run.add_argument("--resume", help="context.json of an unfinished session; options left out keep its values")
     run.add_argument("--note", help="anything a reader must know, printed under the results")
     run.add_argument("--yes", action="store_true", help="confirm that billable queries may run")
     add_out(run)
@@ -475,6 +621,9 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):  # redirected output on Windows cannot encode every character
+            stream.reconfigure(errors="backslashreplace")
     args = parser().parse_args()
     args.function(args)
 

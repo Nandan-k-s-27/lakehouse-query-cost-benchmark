@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from string import Template
@@ -157,7 +160,17 @@ def render(path: Path, *, platform: str | None = None, **values: str) -> list[st
     return split_statements(Template(path.read_text("utf-8")).substitute(values))
 
 
-def query_sql(platform: str, query_id: str, schema: str, variant: str = "") -> str:
+class _PlaceholderNames(dict):
+    def __missing__(self, key: str) -> str:
+        return f"${{{key}}}"
+
+
+def template_statements(path: Path) -> list[str]:
+    """The statements of render() with the placeholder names left in, so they hold no path, database name or id."""
+    return split_statements(Template(path.read_text("utf-8")).substitute(_PlaceholderNames()))
+
+
+def _query_path(platform: str, query_id: str, variant: str = "") -> Path:
     """A variant may bring its own text for a query, such as a join hint, in queries/<platform>/<variant>/."""
     if platform not in PLATFORMS:
         raise ValueError(f"unknown platform {platform!r}")
@@ -174,7 +187,27 @@ def query_sql(platform: str, query_id: str, schema: str, variant: str = "") -> s
         path = (folder / f"{query_id}.sql").resolve()
     if not path.is_relative_to(folder):
         raise ValueError(f"query path escapes {folder}")
+    return path
+
+
+def query_sql(platform: str, query_id: str, schema: str, variant: str = "") -> str:
+    path = _query_path(platform, query_id, variant)
     statements = render(path, platform=platform, schema=schema)
     if len(statements) != 1:
         raise ValueError(f"{path} must hold exactly one statement")
     return statements[0]
+
+
+def queries_hash(platform: str, variants: Iterable[Variant], queries: Iterable[str]) -> str:
+    """Identifies the text of every statement a session runs. Comments and schema names do not count."""
+    queries = list(queries)
+    texts = []
+    for variant in variants:
+        for query in queries:
+            if query in variant.skip:
+                continue
+            paths = [_query_path(platform, query, variant.name)]
+            if query == "M1":
+                paths += [ROOT / "queries" / platform / "M1.setup.sql", _query_path(platform, "M1.verify")]
+            texts.append([variant.name, query, *(template_statements(path) for path in paths)])
+    return hashlib.sha256(json.dumps(texts).encode()).hexdigest()

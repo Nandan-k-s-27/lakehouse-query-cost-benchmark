@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import signal
+import threading
 from collections import Counter
 
 import pytest
@@ -8,7 +10,7 @@ from conftest import answer
 
 from harness.adapters.base import Adapter, Metrics
 from harness.answers import ExpectedAnswers
-from harness.runner import collect, read_csv, run_session, schedule
+from harness.runner import ResumeError, collect, read_csv, run_session, schedule
 from harness.sqlfiles import QUERY_IDS, Variant, load_platform
 
 
@@ -146,11 +148,19 @@ def test_collect_fills_in_later_and_never_loses_data(answers, tmp_path):
     assert collect(adapter, path) == (32, 32, 0)
     adapter.history = {i: Metrics(server_ms=5.0, metered_units=0.1) for i in ids}
     assert collect(adapter, path) == (32, 32, 32)
-    adapter.history = {}
-    with pytest.raises(RuntimeError, match="the file was kept"):
-        collect(adapter, path)
+    adapter.history = {}  # expired: nothing is lost, because the values already saved are merged back in
+    assert collect(adapter, path) == (32, 32, 32)
     [metrics] = tmp_path.glob("*.metrics.csv")
     assert all(r["metered_units"] == "0.1" for r in read_csv(metrics))
+    adapter.history = {ids[0]: Metrics(server_ms=6.0)}
+    assert collect(adapter, path) == (32, 32, 32)
+
+    log = path.with_name(path.name.replace("context.json", "runs.csv"))
+    log.write_text("".join(log.read_text("utf-8").splitlines(keepends=True)[:-1]), encoding="utf-8")
+    before = metrics.read_bytes()
+    with pytest.raises(RuntimeError, match="the file was kept"):
+        collect(adapter, path)
+    assert metrics.read_bytes() == before
 
 
 def test_local_session_end_to_end(duck, expected, answers, tmp_path):
@@ -186,38 +196,6 @@ def test_timeout_forwarded_and_errors_redacted(answers, tmp_path):
     assert "super_secret_token_xyz" not in rows[0]["detail"] and "[REDACTED]" in rows[0]["detail"]
 
 
-def test_interrupt_cancels_and_resume_completes_without_duplicates(answers, tmp_path):
-    cancelled = []
-
-    class InterruptFake(FakeCloud):
-        def __init__(self, *a, **k):
-            super().__init__(*a, **k)
-            self.calls = 0
-
-        def _run(self, sql, tag):
-            self.calls += 1
-            if self.calls == 2:
-                raise KeyboardInterrupt()
-            return super()._run(sql, tag)
-
-        def cancel(self, statement_id=None):
-            cancelled.append(statement_id)
-
-    interrupter = InterruptFake(answers)
-    with pytest.raises(KeyboardInterrupt):
-        session(interrupter, answers, tmp_path, measured=1, seed=5, only=["A1"])
-    [ctx_path] = list(tmp_path.glob("*.context.json"))
-    ctx = json.loads(ctx_path.read_text("utf-8"))
-    assert ctx["status"] == "interrupted" and len(cancelled) == 1
-    assert len(read_csv(ctx_path.with_name(ctx_path.name.replace("context.json", "runs.csv")))) == 1
-
-    resumed_path = session(FakeCloud(answers), answers, tmp_path, measured=1, seed=5, only=["A1"], resume_from=ctx_path)
-    assert resumed_path == ctx_path
-    rows = read_csv(ctx_path.with_name(ctx_path.name.replace("context.json", "runs.csv")))
-    keys = [(int(r["round"]), r["variant"], r["query_id"]) for r in rows]
-    assert len(rows) == 4 and len(set(keys)) == 4
-
-
 def test_collect_empty_merge_and_rejects_invalid_metrics(answers, tmp_path):
     ctx_path = session(FakeCloud(answers, break_query="all"), answers, tmp_path, measured=0, only=["A1"])
     # Create a session with only errored rows (empty statement_id)
@@ -242,3 +220,272 @@ def test_collect_empty_merge_and_rejects_invalid_metrics(answers, tmp_path):
         adapter.history = {ids[0]: Metrics(server_ms=bad), ids[1]: Metrics(server_ms=6.0)}
         with pytest.raises(ValueError):
             collect(adapter, path)
+
+
+# --- Interrupts and resuming ----------------------------------------------------------------------------
+
+
+class StopsAt(FakeCloud):
+    """Is interrupted while it runs its nth statement. `convert` imitates a driver that hides the interrupt."""
+
+    def __init__(self, answers, stop_at, convert=False, signum=None, **options):
+        super().__init__(answers, **options)
+        self.stop_at, self.convert, self.signum = stop_at, convert, signum
+
+    def _run(self, sql, tag):
+        if len(self.statements) + 1 == self.stop_at:
+            try:
+                if self.signum is None:
+                    raise KeyboardInterrupt
+                signal.raise_signal(self.signum)
+            except KeyboardInterrupt:
+                if self.convert == "swallow":
+                    return super()._run(sql, tag)
+                if self.convert:
+                    raise RuntimeError("operation was cancelled") from None
+                raise
+        return super()._run(sql, tag)
+
+
+def log_of(path, kind="runs"):
+    return path.with_name(path.name.replace("context.json", f"{kind}.csv"))
+
+
+def interrupted(answers, folder, stop_at, only=("A1", "A2"), measured=2, **options):
+    with pytest.raises(KeyboardInterrupt):
+        session(StopsAt(answers, stop_at, **options), answers, folder, measured=measured, seed=5, only=only)
+    [path] = folder.glob("*.context.json")
+    assert json.loads(path.read_text("utf-8"))["status"] == "interrupted"
+    return path
+
+
+def resume(adapter, answers, path, only=("A1", "A2"), measured=2, **options):
+    return session(adapter, answers, path.parent, measured=measured, seed=5, only=only, resume_from=path, **options)
+
+
+def edit_context(path, **changes):
+    context = json.loads(path.read_text("utf-8")) | changes
+    path.write_text(json.dumps({k: v for k, v in context.items() if v != "REMOVE"}), encoding="utf-8")
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.parametrize("convert", [False, True])
+def test_a_signal_interrupts_even_when_the_driver_converts_it(answers, tmp_path, signum, convert):
+    handler = signal.getsignal(signum)
+    path = interrupted(answers, tmp_path, 3, signum=signum, convert=convert)
+    assert [r["answer"] for r in read_csv(log_of(path))] == ["ok", "ok"]  # the interrupted statement is no failure
+    assert signal.getsignal(signum) == handler
+
+
+def test_a_signal_that_the_driver_swallows_stops_the_session_after_the_statement(answers, tmp_path):
+    path = interrupted(answers, tmp_path, 3, signum=signal.SIGINT, convert="swallow")
+    assert [r["answer"] for r in read_csv(log_of(path))] == ["ok"] * 3
+
+
+def test_a_signal_during_a_real_duckdb_query_ends_the_session_as_interrupted(duck, answers, tmp_path):
+    """DuckDB either raises RuntimeError or drops the KeyboardInterrupt and finishes the query."""
+
+    sent = threading.Event()
+
+    def interrupt():
+        signal.raise_signal(signal.SIGINT)
+        sent.set()
+
+    class Slow(FakeCloud):
+        def _run(self, sql, tag):
+            if not self.statements:
+                threading.Timer(0.3, interrupt).start()
+            while not sent.is_set():  # so the signal always finds a query, however fast the machine is
+                duck.execute("SELECT COUNT(*) FROM range(1000000) a, range(60) b WHERE hash(a.range + b.range) % 7 = 1")
+            return super()._run(sql, tag)
+
+    with pytest.raises(KeyboardInterrupt):
+        local_session(Slow(answers), answers, tmp_path)
+    [path] = tmp_path.glob("*.context.json")
+    assert json.loads(path.read_text("utf-8"))["status"] == "interrupted"
+    rows = read_csv(log_of(path))
+    assert len(rows) <= 1 and all(r["answer"] == "ok" for r in rows)
+    assert duck.execute("SELECT 1").rows == [(1,)]
+
+
+def test_an_ordinary_error_without_a_signal_is_still_a_row(answers, tmp_path):
+    path = session(StopsAt(answers, 3, convert=True), answers, tmp_path, measured=1, only=["A1"])
+    assert [r["answer"] for r in read_csv(log_of(path))] == ["ok", "ok", "error", "error"]
+
+
+def test_resume_warms_up_again_and_finishes_the_plan(answers, tmp_path, capsys):
+    # Four warm-ups and two of the eight measured runs finish before the interrupt.
+    path = interrupted(answers, tmp_path, 7)
+    first = read_csv(log_of(path))
+    assert resume(FakeCloud(answers), answers, path) == path
+    rows = read_csv(log_of(path))
+    assert rows[:6] == first and len(rows) == 6 + 4 + 6
+    assert [(r["phase"], r["round"]) for r in rows[6:10]] == [("warmup", "0")] * 4
+    measured = [(r["round"], r["variant"], r["query_id"]) for r in rows if r["phase"] == "measured"]
+    assert len(measured) == len(set(measured)) == 8
+    name = path.name.removesuffix(".context.json")
+    assert [r["run_id"] for r in rows[6:]] == [f"{name}-r1-{n:04d}" for n in range(7, 17)]
+    context = json.loads(path.read_text("utf-8"))
+    [entry] = context["resumes"]
+    assert context["status"] == "ok" and entry["first_run_id"] == f"{name}-r1-0007" and entry["warmups"] == 4
+    assert "10 runs, 4 of them extra warm-ups" in capsys.readouterr().out
+
+
+def test_resume_warms_up_only_cells_with_runs_to_do_and_counts_resumes(answers, tmp_path):
+    path = interrupted(answers, tmp_path, 12)  # one measured run is left
+    with pytest.raises(KeyboardInterrupt):
+        resume(StopsAt(answers, 2), answers, path)  # stopped after its warm-up
+    resume(FakeCloud(answers), answers, path)
+    rows = read_csv(log_of(path))
+    assert [r["phase"] for r in rows[11:]] == ["warmup", "warmup", "measured"]
+    assert len({(r["variant"], r["query_id"]) for r in rows[11:]}) == 1
+    assert [r["run_id"].split("-", 2)[2] for r in rows[11:]] == ["r1-0012", "r2-0013", "r2-0014"]
+    assert len(json.loads(path.read_text("utf-8"))["resumes"]) == 2
+
+
+def test_failed_runs_are_final_and_the_session_ends_incomplete(answers, tmp_path, capsys):
+    path = interrupted(answers, tmp_path, 7, wrong_query="A2")
+    failed = [r for r in read_csv(log_of(path)) if r["answer"] == "wrong"]
+    resume(FakeCloud(answers), answers, path)
+    rows = read_csv(log_of(path))
+    assert [r for r in rows if r["answer"] == "wrong"] == failed
+    output = capsys.readouterr().out
+    assert "stay failed" in output and "baseline A2 (wrong)" in output
+    assert json.loads(path.read_text("utf-8"))["status"] == "incomplete"
+    with pytest.raises(ResumeError, match="nothing is pending"):
+        resume(FakeCloud(answers), answers, path)
+
+
+@pytest.mark.parametrize(("options", "status"), [({}, "ok"), ({"break_query": "A2"}, "incomplete")])
+def test_a_session_is_ok_only_when_every_run_is(answers, tmp_path, options, status):
+    path = session(FakeCloud(answers, **options), answers, tmp_path, measured=1, seed=0, only=["A1", "A2", "A3"])
+    assert json.loads(path.read_text("utf-8"))["status"] == status
+
+
+@pytest.mark.parametrize(
+    ("changes", "match"),
+    [
+        ({"orders": 1}, "orders was 1 "),
+        ({"platform": "fabric"}, "platform was"),
+        ({"measured_runs": 7}, "measured_runs was 7"),
+        ({"queries": ["A1"]}, "queries was"),
+        ({"queries_sha256": "0"}, "queries_sha256 was"),
+        ({"timeout_s": 9}, "timeout_s was 9"),
+        ({"order_seed": 1}, "order_seed 1, not 5"),
+        ({"variants": {"baseline": None, "clustered": None}}, "variants was"),
+        ({"unit_price_usd": 3.0}, "unit_price_usd was 3.0"),
+        ({"price_source": "old page"}, "price_source was 'old page' and is now None"),
+        ({"edition": "Standard"}, "edition was"),
+        ({"engine_version": "Fake 0"}, "engine_version was 'Fake 0'"),
+        ({"engine_version": "REMOVE"}, "does not record engine_version"),
+        ({"queries_sha256": "REMOVE"}, "does not record queries_sha256"),
+        ({"timeout_s": "REMOVE"}, "does not record timeout_s"),
+        ({"session": "../elsewhere"}, "names another session"),
+        ({"kind": "build"}, "is a build"),
+    ],
+)
+def test_resume_refuses_anything_that_is_not_the_same(answers, tmp_path, changes, match):
+    path = interrupted(answers, tmp_path, 7)
+    edit_context(path, **changes)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    adapter = FakeCloud(answers)
+    with pytest.raises(ResumeError, match=match):
+        resume(adapter, answers, path)
+    assert not adapter.statements and {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    ("damage", "match"),
+    [
+        (lambda lines: [*lines[:-1], lines[-1].rstrip("\n")], "no final newline"),
+        (lambda lines: [*lines, lines[-1]], "same run_id twice"),
+        (lambda lines: [*lines, "other-session-0009" + lines[-1][lines[-1].index(",") :]], "not from this session"),
+        (lambda lines: [*lines[:-1], lines[-1][:30] + "\n"], "wrong number of columns"),
+        (lambda lines: [*lines[:-1], lines[-1].replace(",measured,1,", ",measured,9,")], "not in the plan"),
+    ],
+)
+def test_resume_refuses_a_damaged_log(answers, tmp_path, damage, match):
+    path = interrupted(answers, tmp_path, 7)
+    lines = log_of(path).read_text("utf-8").splitlines(keepends=True)
+    log_of(path).write_text("".join(damage(lines)), encoding="utf-8", newline="\n")
+    with pytest.raises(ResumeError, match=match):
+        resume(FakeCloud(answers), answers, path)
+
+
+def test_new_ids_continue_after_the_highest_number(answers, tmp_path):
+    path = interrupted(answers, tmp_path, 7)
+    lines = log_of(path).read_text("utf-8").splitlines(keepends=True)
+    log_of(path).write_text("".join(lines[:1] + lines[2:]), encoding="utf-8", newline="\n")  # one row removed by hand
+    resume(FakeCloud(answers), answers, path)
+    ids = [r["run_id"] for r in read_csv(log_of(path))]
+    assert ids[5].endswith("-r1-0007") and len(ids) == len(set(ids))
+
+
+def test_a_note_given_on_resume_is_appended(answers, tmp_path):
+    path = interrupted(answers, tmp_path, 7)
+    edit_context(path, note="busy laptop")
+    platform = load_platform("snowflake", 100_000, {"database": "DB"})
+    variants = [platform.variants["baseline"], platform.variants["clustered"]]
+    context = {"unit_price_usd": 2.0, "note": "power cut"}
+    run_session(
+        FakeCloud(answers),
+        platform,
+        variants,
+        100_000,
+        answers,
+        tmp_path,
+        context,
+        2,
+        5,
+        ["A1", "A2"],
+        resume_from=path,
+    )
+    assert json.loads(path.read_text("utf-8"))["note"] == "busy laptop; power cut"
+
+
+def local_session(adapter, answers, folder, **options):
+    platform = load_platform("duckdb", 100_000, {})
+    variants = list(platform.variants.values())
+    return run_session(adapter, platform, variants, 100_000, answers, folder, {}, 1, 5, ["A1"], **options)
+
+
+@pytest.mark.parametrize("stop_at", [4, 5])  # 5: every run is done, and only a metric row is missing
+def test_duckdb_resume_adds_missing_metric_rows(answers, tmp_path, stop_at):
+    if stop_at == 5:
+        path = local_session(FakeCloud(answers), answers, tmp_path)
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            local_session(StopsAt(answers, stop_at), answers, tmp_path)
+        [path] = tmp_path.glob("*.context.json")
+    lines = log_of(path, "metrics").read_text("utf-8").splitlines(keepends=True)
+    log_of(path, "metrics").write_text("".join(lines[:-1]), encoding="utf-8", newline="\n")
+    local_session(FakeCloud(answers), answers, tmp_path, resume_from=path)
+    runs, metrics = read_csv(log_of(path)), read_csv(log_of(path, "metrics"))
+    assert {r["run_id"]: r["client_ms"] for r in runs} == {m["run_id"]: m["server_ms"] for m in metrics}
+    assert len(metrics) == len(runs) and {m["from_cache"] for m in metrics} == {"False"}
+    assert json.loads(path.read_text("utf-8"))["status"] == "ok"
+
+
+def test_a_session_of_another_process_keeps_its_context(answers, tmp_path, monkeypatch):
+    from harness import runner
+
+    class Frozen(runner.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 24, 10, 0, 0, tzinfo=tz)
+
+    monkeypatch.setattr(runner, "datetime", Frozen)
+    path = session(FakeCloud(answers), answers, tmp_path, measured=1, seed=5, only=["A1"])
+    before = path.read_bytes()
+    with pytest.raises(FileExistsError):
+        session(FakeCloud(answers), answers, tmp_path, measured=1, seed=6, only=["A1"])
+    assert path.read_bytes() == before
+
+
+def test_error_details_go_through_the_adapter(answers, tmp_path):
+    class Private(FakeCloud):
+        def redact(self, text):
+            return text.replace("warehouse", "[REDACTED]")
+
+    path = session(Private(answers, break_query="A1"), answers, tmp_path, measured=0, only=["A1"])
+    assert {r["detail"] for r in read_csv(log_of(path))} == {"[REDACTED] is gone"}

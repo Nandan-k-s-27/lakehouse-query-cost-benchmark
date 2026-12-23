@@ -214,7 +214,7 @@ def test_build_section_reports_partial_failed_uncollected_and_empty_variants(tmp
     write_build("build-4-empty-variants", {}, ["ok"], [(1, 0.25)])
 
     text = build_summary(tmp_path)
-    assert "| partial (1/2) |" in text
+    assert "| 1.00 (1 of 2 metered) |" in text  # the known part, never shown as the whole cost
     assert "| failed |" in text
     assert "| not collected |" in text
     assert "| 0.50 |" in text
@@ -293,3 +293,76 @@ def test_cloud_only_summary_omits_duckdb_caveat_and_includes_fwer_footnote(tmp_p
     text = build_summary(tmp_path)
     assert "DuckDB sessions ran on a laptop" not in text
     assert "33.7%" in text
+
+
+@pytest.mark.parametrize("status", ["running", "failed"])
+def test_an_unfinished_build_never_shows_a_cost(tmp_path, status):
+    context = {
+        "session": "build-1",
+        "kind": "build",
+        "platform": "snowflake",
+        "status": status,
+        "started_at": "2026-12-01T10:00:00+00:00",
+        "orders": 1_000_000,
+        "variants": {"v": None},
+        "unit_price_usd": 2.0,
+    }
+    (tmp_path / "build-1.context.json").write_text(json.dumps(context), encoding="utf-8")
+    with (
+        CsvLog(tmp_path / "build-1.runs.csv", Run) as runs,
+        CsvLog(tmp_path / "build-1.metrics.csv", Metric) as metrics,
+    ):
+        runs.write(Run("build-1-0001", "v", "S01", "build", 0, "", "1", 1000.0, None, "ok", ""))
+        metrics.write(Metric("build-1-0001", 1000.0, None, False, None, None, None, None, 0.5))
+    assert "| 1.00 | failed |" in build_summary(tmp_path)
+
+
+@pytest.mark.parametrize("answer", ["", "o", "oksnowflake-1-99"])
+def test_a_damaged_answer_blocks_the_cell(tmp_path, answer):
+    def damage(run, _metric):
+        if (run["query_id"], run["variant"], run["round"]) == ("A3", "baseline", 4):
+            run["answer"] = answer
+
+    write_session(tmp_path, change=damage)
+    assert cell(tmp_path)[1].problem == "damaged row"
+
+
+@pytest.mark.parametrize("measured", [1, 6])
+def test_too_few_runs_get_no_interval_and_no_verdict(tmp_path, measured):
+    write_session(tmp_path, measured=measured)
+    text = build_summary(tmp_path)
+    assert f"| A3 | baseline → clustered | 0.50 | {MISSING} | too few runs |" in text
+    assert "| faster |" not in text and "bootstrap)" not in text and "family-wise" not in text
+
+
+def test_headline_prefers_a_fully_published_session(tmp_path):
+    def fail_one(run, _metric):
+        if (run["query_id"], run["variant"], run["round"]) == ("A3", "baseline", 4):
+            run["answer"] = "error"
+
+    write_session(tmp_path, "snowflake-good", day=1)
+    write_session(tmp_path, "snowflake-one-failure", day=2, change=fail_one)
+    assert headline(load_sessions(tmp_path))["snowflake"].name == "snowflake-good"
+    [line] = [line for line in build_summary(tmp_path).splitlines() if line.startswith("*Skipped")]
+    assert "snowflake-one-failure" in line and "snowflake-good" not in line
+
+
+def test_headline_falls_back_to_the_newest_session_with_a_published_cell(tmp_path):
+    def fail_one(run, _metric):
+        if (run["query_id"], run["round"]) == ("A3", 4):
+            run["answer"] = "error"
+
+    write_session(tmp_path, "snowflake-a", day=1, change=fail_one)
+    write_session(tmp_path, "snowflake-b", day=2, change=fail_one)
+    assert headline(load_sessions(tmp_path))["snowflake"].name == "snowflake-b"
+    assert "*Skipped" not in build_summary(tmp_path)
+
+
+@pytest.mark.parametrize(("count", "shown"), [(1, "resumed 1 time."), (2, "resumed 2 times.")])
+def test_a_resumed_session_says_so(tmp_path, count, shown):
+    write_session(tmp_path)
+    assert "resumed" not in build_summary(tmp_path)
+    path = tmp_path / "snowflake-1.context.json"
+    context = json.loads(path.read_text("utf-8")) | {"resumes": [{"warmups": 16}] * count}
+    path.write_text(json.dumps(context), encoding="utf-8")
+    assert shown in build_summary(tmp_path)
