@@ -530,6 +530,48 @@ def cmd_chart(args: argparse.Namespace) -> None:
         print(f"wrote {path}")
 
 
+def _step(*argv: str) -> None:
+    """Run another bench command exactly as a user would type it."""
+    print(f"\n== bench {' '.join(argv)}", flush=True)
+    args = parser().parse_args(argv)
+    args.function(args)
+
+
+def cmd_auto(args: argparse.Namespace) -> None:
+    local = args.platform == "duckdb"
+    platform, _, _ = open_platform(args.platform, args.orders)  # a config mistake shows before the long steps
+    require_yes(platform, args.yes, "uploads files, runs billable DDL and runs billable queries")
+    size = ("--orders", str(args.orders))
+    build = ROOT / "build"  # ignored by Git: a laptop's timings are published only on request
+    out = ("--out", str(args.out or (build if local else RESULTS / "raw")))
+    yes = () if local else ("--yes",)
+    if not (data_folder(args.orders) / "parquet" / "manifest.json").exists():
+        _step("generate", *size)
+    expected = RESULTS / "expected" / scale_name(args.orders)
+    if not all((expected / name).exists() for name in ("manifest.json", *(f"{q}.parquet" for q in QUERY_IDS))):
+        _step("load", "duckdb", *size, "--variants", "baseline", "--out", str(build))
+        _step("expected", *size)
+    _step("load", args.platform, *size, *out, *yes)
+    _step("run", args.platform, *size, *out, *yes, *(("--runs", str(args.runs)) if args.runs is not None else ()))
+
+
+def cmd_publish(args: argparse.Namespace) -> None:
+    contexts = [json.loads(p.read_text("utf-8")) for p in sorted((RESULTS / "raw").glob("*.context.json"))]
+    measured = {context["platform"] for context in contexts}
+    failed = []
+    for name in PLATFORMS:
+        if name in measured and name != "duckdb":
+            try:
+                _step("collect", name)
+            except SystemExit as error:  # the report still shows what the other platforms returned
+                print(error)
+                failed.append(name)
+    _step("report")
+    _step("chart")
+    if failed:
+        raise SystemExit(f"published without new metrics from: {', '.join(failed)}")
+
+
 def cmd_teardown(args: argparse.Namespace) -> None:
     platform, config, adapter = open_platform(args.platform, args.orders)
     base = ROOT / "platforms" / args.platform
@@ -612,6 +654,17 @@ def parser() -> argparse.ArgumentParser:
     report = add("report", cmd_report, "Rebuild results/summary.md.", platform=False, orders=False)
     report.add_argument("--check", action="store_true", help="fail if the committed file differs")
     add("chart", cmd_chart, "Draw one chart per session.", platform=False, orders=False)
+    auto = add("auto", cmd_auto, "Do every step up to the measurements, and skip data and answers that exist.")
+    auto.add_argument("--runs", type=int, help=f"measured runs per query (default: {MEASURED_RUNS})")
+    auto.add_argument("--yes", action="store_true", help="confirm that cloud uploads and billable queries may run")
+    auto.add_argument("--out", type=Path, help="raw measurements (default: results/raw, or build for DuckDB)")
+    add(
+        "publish",
+        cmd_publish,
+        "Collect metering for every measured platform, then rebuild the summary and the charts.",
+        platform=False,
+        orders=False,
+    )
     teardown = add("teardown", cmd_teardown, "Remove what the benchmark created on a platform.")
     teardown.add_argument(
         "--all", action="store_true", help="remove cross-scale resources (database, warehouse, monitor, shared files)"

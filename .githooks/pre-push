@@ -1,0 +1,3 @@
+#!/bin/sh
+# Turn on with: git config core.hooksPath .githooks
+exec uv run --no-sync python scripts/check.py

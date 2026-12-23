@@ -5,13 +5,24 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "23 4 * * 1" # weekly, so that a change in the runner images is noticed without a commit
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -19,26 +30,10 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
       - run: uv sync --locked --all-extras
-      - run: uv run --no-sync ruff check .
-      - run: uv run --no-sync ruff format --check .
-      - run: uv run --no-sync pytest
-      - name: Published results match the raw measurements
-        run: uv run --no-sync bench report --check
-      - name: Chart smoke check
-        run: uv run --no-sync python -c "import tempfile; from pathlib import Path; from harness.chart import draw; from harness.report import load_sessions; td = tempfile.TemporaryDirectory(); s = load_sessions(Path('results/raw'))[0]; draw(s, Path(td.name) / 'smoke.png'); td.cleanup()"
+      # Lint, format, tests, and that results/summary.md matches results/raw/.
+      - run: uv run --no-sync python scripts/check.py
 
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
-      - run: uv sync --locked --all-extras
-      - run: uv run --no-sync pytest
-
-  queries:
+  benchmark:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -47,8 +42,12 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
       - run: uv sync --locked
-      # Fails if this machine generates different rows from the published fingerprints.
-      - run: uv run --no-sync bench generate --orders 1m
-      - run: uv run --no-sync bench load duckdb --orders 1m --out build
-      # Fails if any of the eight answers differs from the published one.
-      - run: uv run --no-sync bench run duckdb --orders 1m --runs 1 --out build
+      # Fails if this machine generates other rows than the published ones, or if any answer differs.
+      - run: uv run --no-sync bench auto duckdb --orders 1m --runs 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: duckdb-1m
+          path: build/
+          retention-days: 14
+          if-no-files-found: ignore

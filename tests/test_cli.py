@@ -785,3 +785,69 @@ def test_missing_expected_answers_are_one_line(monkeypatch, tmp_path):
     monkeypatch.setattr(cli.adapters, "create", lambda *_: _NoConnectAdapter())
     with pytest.raises(SystemExit, match="run `bench expected` first"):
         bench("run", "snowflake", "--yes", "--queries", "A1")
+
+
+# --- bench auto and bench publish -------------------------------------------------------------------------
+
+
+@pytest.fixture
+def steps(monkeypatch, tmp_path):
+    """The commands that `auto` or `publish` would run, in a project without data."""
+    seen = []
+    monkeypatch.setattr(cli, "_step", lambda *argv: seen.append(argv))
+    monkeypatch.setattr(cli, "RESULTS", tmp_path / "results")
+    monkeypatch.setattr(cli, "data_folder", lambda _orders: tmp_path / "data")
+    return seen
+
+
+def _auto(*argv):
+    cli.cmd_auto(cli.parser().parse_args(["auto", *argv]))
+
+
+def test_auto_does_every_step_that_is_missing(steps):
+    _auto("duckdb", "--orders", "1m", "--runs", "1")
+    assert [s[:2] for s in steps] == [
+        ("generate", "--orders"),
+        ("load", "duckdb"),
+        ("expected", "--orders"),
+        ("load", "duckdb"),
+        ("run", "duckdb"),
+    ]
+    assert steps[-1][-2:] == ("--runs", "1") and str(cli.ROOT / "build") in steps[-1]
+    for step in steps:
+        cli.parser().parse_args(step)  # each one is a valid command
+
+
+def test_auto_skips_data_and_answers_that_exist(steps, tmp_path, monkeypatch):
+    _write_config(monkeypatch, tmp_path, VALID_SNOWFLAKE_TOML)
+    names = ["manifest.json", *(f"{q}.parquet" for q in cli.QUERY_IDS)]
+    for path in [tmp_path / "data/parquet/manifest.json", *(tmp_path / "results/expected/1m" / n for n in names)]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    _auto("snowflake", "--yes")
+    assert [s[:2] for s in steps] == [("load", "snowflake"), ("run", "snowflake")]
+    assert all("--yes" in s and str(tmp_path / "results" / "raw") in s for s in steps)
+
+
+def test_auto_asks_before_it_spends_or_generates_anything(steps, tmp_path, monkeypatch):
+    _write_config(monkeypatch, tmp_path, VALID_SNOWFLAKE_TOML)
+    with pytest.raises(SystemExit, match="add --yes"):
+        _auto("snowflake")
+    assert steps == []
+
+
+def test_publish_collects_what_was_measured_and_reports_even_after_a_failure(steps, tmp_path, monkeypatch):
+    raw = tmp_path / "results" / "raw"
+    raw.mkdir(parents=True)
+    for name in ("duckdb", "fabric", "snowflake"):
+        (raw / f"{name}-1.context.json").write_text(json.dumps({"platform": name}), encoding="utf-8")
+
+    def step(*argv):
+        steps.append(argv)
+        if argv == ("collect", "snowflake"):
+            raise SystemExit("history is not ready")
+
+    monkeypatch.setattr(cli, "_step", step)
+    with pytest.raises(SystemExit, match="without new metrics from: snowflake"):
+        cli.cmd_publish(cli.parser().parse_args(["publish"]))
+    assert steps == [("collect", "snowflake"), ("collect", "fabric"), ("report",), ("chart",)]
