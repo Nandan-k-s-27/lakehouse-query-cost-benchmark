@@ -1,0 +1,47 @@
+╭─ Summary ──────────╮
+│ Total Time: 0.291s │
+╰────────────────────╯
+╭─ Projection ─────────────────────────────────╮
+│ Projections:                                 │
+│ #0, __internal_decompress_string(#1), #2, #3 │
+│ 72 rows                                  0µs │
+╰───────────────────────┬──────────────────────╯
+╭─ Order By ────────────┴──────────────────────╮
+│ Order By: order_month ASC, status ASC        │
+│ 72 rows                               10.0ms │
+╰───────────────────────┬──────────────────────╯
+╭─ Projection ──────────┴──────────────────────╮
+│ Projections:                                 │
+│ #0, __internal_compress_string_uhugeint(#1), │
+│ #2, #3                                       │
+│ 72 rows                                  0µs │
+╰───────────────────────┬──────────────────────╯
+╭─ Projection ──────────┴──────────────────────╮
+│ Projections:                                 │
+│ #0, __internal_decompress_string(#1), #2, #3 │
+│ 72 rows                                  0µs │
+╰───────────────────────┬──────────────────────╯
+╭─ Hash Group By ───────┴──────────────────────╮
+│ Groups: #0, #1                               │
+│ Aggregates: count_star(), sum(#2)            │
+│ 72 rows                              150.0ms │
+╰───────────────────────┒┎─────────────────────╯
+╭─ Projection ──────────┚┖─────────────────────╮
+│ Projections:                                 │
+│ CAST(date_trunc('MONTH', order_ts) AS DATE), │
+│ status, amount                               │
+│ 1,000,000 rows                       110.0ms │
+╰───────────────────────┒┎─────────────────────╯
+╭─ Projection ──────────┚┖─────────────────────╮
+│ Projections:                                 │
+│ #0, __internal_compress_string_uhugeint(#1), │
+│ #2                                           │
+│ 1,000,000 rows                        20.0ms │
+╰───────────────────────┒┎─────────────────────╯
+╭─ Table Scan ──────────┚┖─────────────────────╮
+│ Table: bench.baseline.orders                 │
+│ Type: Sequential Scan                        │
+│ Projections: order_ts, status, amount        │
+│ Row Groups Scanned: 9 / 9                    │
+│ 1,000,000 rows                        80.0ms │
+╰──────────────────────────────────────────────╯

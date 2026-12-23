@@ -1,0 +1,12 @@
+label = "DuckDB (local)"
+baseline = "baseline"
+tuned = "clustered"
+
+[variants.baseline]
+schema = "baseline"
+script = "load.sql"
+
+[variants.clustered]
+schema = "clustered"
+script = "clustered.sql"
+compare_to = "baseline"

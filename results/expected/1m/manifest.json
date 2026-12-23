@@ -1,0 +1,48 @@
+{
+  "seed": 20261223,
+  "orders": 1000000,
+  "chunks": 10,
+  "tables": {
+    "orders": {
+      "files": 10,
+      "rows": 1000000,
+      "key_sum": 499999500000,
+      "quantity_sum": 2999269,
+      "bytes": 26422910,
+      "min_ts": "2024-01-01 00:00:10.927990",
+      "max_ts": "2025-12-30 23:59:43.594020",
+      "fingerprint": "a63e4b14a340844e691edf9573d4bdbf5986bb31a49dbb122539d1310a1760cd"
+    },
+    "customers": {
+      "files": 1,
+      "rows": 50000,
+      "key_sum": 1250025000,
+      "bytes": 343606,
+      "fingerprint": "31860e8c29bfc5aa47d978152bcad649e832ea6f84d2f11eef466adb7a2be7cb"
+    },
+    "customer_history": {
+      "files": 1,
+      "rows": 79915,
+      "key_sum": 2002688188,
+      "bytes": 585337,
+      "fingerprint": "1a7cf5b27152afd459496d094580c848f04195ae268fd631ae1d14180312b498"
+    },
+    "products": {
+      "files": 1,
+      "rows": 500,
+      "key_sum": 125250,
+      "bytes": 7108,
+      "fingerprint": "d824ee4552c8e12ab4e17404e792e1b203bb411937ce20735bff248d01ca29b0"
+    },
+    "orders_delta": {
+      "files": 1,
+      "rows": 10000,
+      "key_sum": 6385523718,
+      "quantity_sum": 30001,
+      "bytes": 290646,
+      "min_ts": "2025-12-01 00:00:00.077669",
+      "max_ts": "2025-12-30 23:59:43.594020",
+      "fingerprint": "a53be6e5c51a44fcd73885650dd91e1a4bda11bb4b66d41a916b848e781f746e"
+    }
+  }
+}

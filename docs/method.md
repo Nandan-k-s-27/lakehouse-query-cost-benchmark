@@ -1,0 +1,87 @@
+# Method
+
+## Data
+
+`bench generate` writes five tables from a fixed seed. Sizes follow the order count.
+
+| Table | Rows at 100m | Notes |
+|---|---:|---|
+| orders | 100,000,000 | 730 days from 1 January 2024. Because 2024 is a leap year, the window ends on 30 December 2025 (December 2025 has 30 days). The busiest 1% of customers place about 21.5% of orders |
+| customers | 5,000,000 | Segment and current city |
+| customer_history | about 8,000,000 | One to three address versions per customer, with no gaps or overlaps |
+| products | 50,000 | 12 categories |
+| orders_delta | 1,000,000 | 80% updates and 20% inserts (0 deletes; about 4.1% of updates are no-ops), all dated in the last 30 days |
+
+Each orders file covers all 730 days, so no file can be skipped by date until a platform clusters the table. `results/expected/<size>/manifest.json` holds a fingerprint of every table. `bench generate` fails if your rows differ from it.
+
+> **Manifest reproducibility note:** the v1 schema stores `amount` as `float64` (summation order and platform libm `lognormal`/`exp()` implementations can affect least-significant bits). Candidate items for a future manifest v2 are `decimal128` amounts and null-bitmap fingerprinting.
+
+## Rules
+
+1. Every platform loads the same files, and the totals are checked after loading.
+2. Every run's answer is compared with DuckDB's. Counts, keys and dates must be equal. Sums of `amount` may differ by one part in a billion, because floating-point addition depends on order. The tests also recompute all eight answers in plain Python.
+3. The result cache is off, and the platform is asked to confirm it.
+4. One warm-up round, then seven measured rounds. Each round runs every query on every design once, in a new random order. The seed is saved.
+5. Report the median and the middle half of the runs, never the best run.
+6. Three hours of tuning per platform, logged in [tuning-log.md](tuning-log.md).
+
+## Time
+
+| Platform | Source | Column |
+|---|---|---|
+| Snowflake | `ACCOUNT_USAGE.QUERY_HISTORY` | `EXECUTION_TIME` |
+| Databricks | Query History API | `execution_time_ms` |
+| Fabric | `queryinsights.exec_requests_history` | `total_elapsed_time_ms` |
+
+These are not the same thing. Fabric reports the total elapsed time for the query, while Snowflake and Databricks report execution time without compilation. Compare before with after on one platform, and use cost to compare platforms.
+
+Similarly, *held cost* assumes compute billed strictly while each query executes (mean active time × compute rate × unit price), whereas *metered cost* comes from platform attribution views that exclude idle auto-suspend tails or allocate compute in minimum billing windows.
+
+## Cost
+
+| Measure | Formula |
+|---|---|
+| Held | median hours × units per hour × unit price × 1,000 |
+| Metered | median metered units × unit price × 1,000 |
+
+| Platform | Metered units | Known gaps |
+|---|---|---|
+| Snowflake | `CREDITS_ATTRIBUTED_COMPUTE` plus query acceleration credits | Leaves out idle time and cloud services. Skips queries of about 100 ms or less. A gap between two queries in the same minute is charged to them |
+| Databricks | `active_usage_quantity` in `system.billing.attributed_cost`, or the `billing_by_principal` view for workspace admins | Beta. Leaves out idle time. It may be empty on Free Edition, and then only held cost is reported |
+| Fabric | `allocated_cpu_time_ms` ÷ 3,600,000 × 0.538 CU per vCore (CU-hours), the [published rate](https://learn.microsoft.com/en-us/fabric/enterprise/fabric-operations) | Compute is allocated in windows of at least a minute, so check the session total against the Capacity Metrics app within 14 days |
+
+Prices are list prices, stored with each session together with their source. On 23 December 2026 the Azure Retail Prices API listed $0.77 per DBU for Premium Serverless SQL and $0.20 per CU-hour for Fabric in Central India. Read the Snowflake credit price for your own edition and region.
+
+## Is a difference real?
+
+`harness/stats.py` resamples both sets of runs 10,000 times and takes the middle 95% of the ratio of medians. If that interval includes 1, the finding is "no measurable change".
+
+I simulated this with seven runs per side, no true difference and lognormal noise (1,500 trials for each of two noise levels). The interval contained the true ratio in 96% to 98% of trials, so it is slightly cautious. Note that with `n = 7` measured runs per side the bootstrap distribution has discrete granularity, and eight unadjusted 95% confidence intervals carry a `1 - 0.95^8 = 33.7%` family-wise false-positive rate under a global null, so treat borderline single-query findings cautiously.
+
+## Differences between dialects
+
+| Query | Difference |
+|---|---|
+| A1, A2, W1 | Fabric uses `DATETRUNC(MONTH, …)`, the others `DATE_TRUNC('MONTH', …)` |
+| A3 | Each platform has its own timestamp literal |
+| W2 | Databricks casts both timestamps to dates. Its `DATEDIFF(DAY, …)` counts whole 24-hour periods, while the others count calendar days. Without the cast the answer is wrong |
+| M1 | The merge text is the same. The untimed copy before it uses each platform's own clone (on Fabric Warehouse this is a non-atomic 2-statement `DROP` + `CREATE TABLE ... AS CLONE OF`) |
+
+The tests translate all 24 cloud queries to DuckDB and compare the answers. That finds mistakes in the SQL, but only a run on the platform proves the platform agrees.
+
+## Choices that differ from the original plan
+
+- **Snappy instead of Zstandard.** Fabric's `COPY INTO` documents only Snappy and GZIP for Parquet, and every platform must load the same files.
+- **M1 matches on `order_id` and `order_ts`.** An order's timestamp never changes, so the result is the same. It gives clustering by date a chance to help the merge.
+- **Before and after exist side by side** instead of one after the other, so a slow hour affects both.
+- **Databricks uses 2-column liquid clustering (`CLUSTER BY (order_ts, customer_id)`).** Snowflake, Fabric, and DuckDB cluster/sort by `order_ts` alone, whereas Databricks adds `customer_id` to also test skew-heavy sorting/windowing (`W2`) using liquid clustering's multi-column keys.
+- **Fabric's metered cost comes from a query**, not from a manual export.
+
+## Limits
+
+- **Compute sizes differ.** An X-Small, a 2X-Small and an F4 are not equal hardware.
+- **Snowflake generation 2 tunes itself.** [Snowflake Optima](https://docs.snowflake.com/en/user-guide/snowflake-optima) may add hidden indexes and learn better plans between runs. Look for times that fall steadily from round to round.
+- **Storage caches stay on.** The results describe a warm warehouse, and both designs compete for the same cache.
+- **Databricks may use deletion vectors** in M1, which postpones part of the rewriting cost.
+- **One user at a time.** This says nothing about concurrency.
+- **Vendor terms.** Read each vendor's benchmark clause before publishing results.

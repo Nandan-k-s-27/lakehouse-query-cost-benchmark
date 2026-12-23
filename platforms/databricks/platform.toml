@@ -1,0 +1,31 @@
+label = "Databricks"
+baseline = "baseline"
+tuned = "clustered"
+
+[variants.baseline]
+schema = "${catalog}.bench_baseline_${scale}"
+script = "load.sql"
+
+[variants.clustered]
+schema = "${catalog}.bench_clustered_${scale}"
+script = "clustered.sql"
+compare_to = "baseline"
+
+[variants.statistics]
+schema = "${catalog}.bench_statistics_${scale}"
+script = "statistics.sql"
+compare_to = "baseline"
+manual = true
+
+# The next two read the baseline tables and change only a join hint: see queries/databricks/<variant>/.
+[variants.broadcast_join]
+schema = "${catalog}.bench_baseline_${scale}"
+compare_to = "baseline"
+skip = ["A1", "A2", "A3", "W1", "W2", "M1"]
+manual = true
+
+[variants.shuffle_join]
+schema = "${catalog}.bench_baseline_${scale}"
+compare_to = "baseline"
+skip = ["A1", "A2", "A3", "W1", "W2", "M1"]
+manual = true

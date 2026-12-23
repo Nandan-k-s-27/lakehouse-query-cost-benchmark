@@ -1,0 +1,7 @@
+run_id,variant,query_id,phase,round,started_at,statement_id,client_ms,row_count,answer,detail
+build-duckdb-baseline-20261223T061612Z-0001,baseline,S01,build,0,2026-12-23T06:16:12.778+00:00,local-1,20.023,,ok,CREATE SCHEMA IF NOT EXISTS baseline
+build-duckdb-baseline-20261223T061612Z-0002,baseline,S02,build,0,2026-12-23T06:16:12.800+00:00,local-2,1437.981,,ok,CREATE OR REPLACE TABLE baseline.orders AS SELECT * FROM read_parquet('E:/Post_B
+build-duckdb-baseline-20261223T061612Z-0003,baseline,S03,build,0,2026-12-23T06:16:14.254+00:00,local-3,169.789,,ok,CREATE OR REPLACE TABLE baseline.customers AS SELECT * FROM read_parquet('E:/Pos
+build-duckdb-baseline-20261223T061612Z-0004,baseline,S04,build,0,2026-12-23T06:16:14.426+00:00,local-4,68.051,,ok,CREATE OR REPLACE TABLE baseline.customer_history AS SELECT * FROM read_parquet(
+build-duckdb-baseline-20261223T061612Z-0005,baseline,S05,build,0,2026-12-23T06:16:14.495+00:00,local-5,18.288,,ok,CREATE OR REPLACE TABLE baseline.products AS SELECT * FROM read_parquet('E:/Post
+build-duckdb-baseline-20261223T061612Z-0006,baseline,S06,build,0,2026-12-23T06:16:14.514+00:00,local-6,22.916,,ok,CREATE OR REPLACE TABLE baseline.orders_delta AS SELECT * FROM read_parquet('E:/

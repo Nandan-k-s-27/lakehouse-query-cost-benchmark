@@ -1,0 +1,42 @@
+# Copy to config/bench.toml, which Git ignores. No passwords or tokens belong here: each driver signs in with
+# its own profile. Prices are copied into every session's context file, so read them on the day you run.
+
+[duckdb]
+memory_limit = "2GB"
+threads = 4
+
+[snowflake]
+connection_name = "bench"          # a section of ~/.snowflake/connections.toml
+database = "QUERY_COST_BENCH"
+warehouse = "QUERY_COST_BENCH_WH"
+credit_quota = 10                  # the resource monitor suspends the warehouse at this many credits a month
+edition = "Standard"
+# units_per_hour = ...             # credits per hour for an X-Small generation 2 warehouse in your cloud
+# unit_price_usd = ...             # price per credit for your edition and region
+# price_source = "Snowflake pricing page, read on YYYY-MM-DD"
+
+[databricks]
+profile = "bench"                  # a section of ~/.databrickscfg
+warehouse_id = "0123456789abcdef"
+catalog = "workspace"
+region = "unknown"
+edition = "Free Edition"
+# Match units_per_hour, unit_price_usd, and price_source to the actual edition and region you run
+# (Free Edition metering may be empty; do not pair it with Premium Serverless list pricing).
+# units_per_hour = 4               # DBU per hour for a 2X-Small; confirm on the warehouse page
+# unit_price_usd = 0.77            # Azure Retail Prices API, Central India, Premium Serverless SQL (2026-12-23)
+# price_source = "Databricks/Azure pricing page, read on YYYY-MM-DD"
+
+[fabric]
+server = "xxxxxxxx.datawarehouse.fabric.microsoft.com"
+warehouse = "query_cost_bench"
+lakehouse = "query_cost_bench_lh"  # in the same workspace; holds the uploaded Parquet files
+workspace_id = "00000000-0000-0000-0000-000000000000"
+lakehouse_id = "00000000-0000-0000-0000-000000000000"
+region = "Central India"
+capacity = "F4"
+edition = "Pay-as-you-go"
+# Read the CU-hour price for your region and capacity type on the day you run.
+# units_per_hour = 4               # capacity units of the SKU: F2 = 2, F4 = 4, trial = 64
+# unit_price_usd = 0.20            # Azure Retail Prices API, Central India, Data Warehouse Capacity Usage (2026-12-23)
+# price_source = "Azure Retail Prices API, read on YYYY-MM-DD"

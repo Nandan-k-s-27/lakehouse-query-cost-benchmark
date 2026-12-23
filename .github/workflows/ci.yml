@@ -1,0 +1,54 @@
+name: ci
+
+# Nothing here connects to a cloud platform. The runner also refuses to when CI is set.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7 # pin to full commit SHA in GitHub
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7 # pin to full commit SHA in GitHub
+      - run: uv sync --locked --all-extras
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync pytest
+      - name: Published results match the raw measurements
+        run: uv run --no-sync bench report --check
+      - name: Chart smoke check
+        run: uv run --no-sync python -c "import tempfile; from pathlib import Path; from harness.chart import draw; from harness.report import load_sessions; td = tempfile.TemporaryDirectory(); s = load_sessions(Path('results/raw'))[0]; draw(s, Path(td.name) / 'smoke.png'); td.cleanup()"
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7 # pin to full commit SHA in GitHub
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7 # pin to full commit SHA in GitHub
+      - run: uv sync --locked --all-extras
+      - run: uv run --no-sync pytest
+
+  queries:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7 # pin to full commit SHA in GitHub
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7 # pin to full commit SHA in GitHub
+      - run: uv sync --locked
+      # Fails if this machine generates different rows from the published fingerprints.
+      - run: uv run --no-sync bench generate --orders 1m
+      - run: uv run --no-sync bench load duckdb --orders 1m --out build
+      # Fails if any of the eight answers differs from the published one.
+      - run: uv run --no-sync bench run duckdb --orders 1m --runs 1 --out build

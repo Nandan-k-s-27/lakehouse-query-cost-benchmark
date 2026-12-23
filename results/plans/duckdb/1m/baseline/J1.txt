@@ -1,0 +1,67 @@
+╭─ Summary ───────────╮
+│ Total Time:  0.249s │
+│ Data Read: 524.2 kB │
+╰─────────────────────╯
+╭─ Projection ───────────────────────────────╮
+│ Projections:                               │
+│ __internal_decompress_string(#0),          │
+│ __internal_decompress_string(#1), #2, #3   │
+│ 48 rows                                0µs │
+╰──────────────────────┬─────────────────────╯
+╭─ Order By ───────────┴─────────────────────╮
+│ Order By: segment ASC, category ASC        │
+│ 48 rows                             10.0ms │
+╰──────────────────────┬─────────────────────╯
+╭─ Projection ─────────┴─────────────────────╮
+│ Projections:                               │
+│ __internal_compress_string_uhugeint(#0),   │
+│ __internal_compress_string_uhugeint(#1),   │
+│ #2, #3                                     │
+│ 48 rows                                0µs │
+╰──────────────────────┬─────────────────────╯
+╭─ Projection ─────────┴─────────────────────╮
+│ Projections:                               │
+│ __internal_decompress_string(#0),          │
+│ __internal_decompress_string(#1), #2, #3   │
+│ 48 rows                                0µs │
+╰──────────────────────┬─────────────────────╯
+╭─ Hash Group By ──────┴─────────────────────╮
+│ Groups: #0, #1                             │
+│ Aggregates: count_star(), sum(#2)          │
+│ 48 rows                             80.0ms │
+╰──────────────────────┒┎────────────────────╯
+╭─ Projection ─────────┚┖────────────────────╮
+│ Projections: segment, category, amount     │
+│ 960,159 rows                           0µs │
+╰──────────────────────┒┎────────────────────╯
+╭─ Projection ─────────┚┖────────────────────╮
+│ Projections:                               │
+│ #0,                                        │
+│ __internal_compress_string_uhugeint(#1),   │
+│ __internal_compress_string_uhugeint(#2)    │
+│ 960,159 rows                       140.0ms │
+╰──────────────────────┒┎────────────────────╯
+╭─ Hash Join ──────────┚┖────────────────────╮
+│ Join Type: INNER                           │
+│ Conditions: customer_id = customer_id      │
+│ 960,159 rows                        10.0ms │
+╰──────────────────────┰┰────────────────────╯
+                       ┃┠────────────────────────────────────────────────────────────────────────────╮
+╭─ Hash Join ──────────┚┖────────────────────╮                                      ╭─ Table Scan ───┴────────────────╮
+│ Join Type: INNER                           │                                      │ Table: bench.baseline.customers │
+│ Conditions: product_id = product_id        │                                      │ Type: Sequential Scan           │
+│ 960,159 rows                        20.0ms │                                      │ Projections: customer_id,       │
+╰──────────────────────┰┰────────────────────╯                                      │              segment            │
+                       ┃┠────────────────────────────────────────╮                  │ Row Groups Scanned: 1 / 1       │
+╭─ Table Scan ─────────┚┖────────────────────╮  ╭─ Table Scan ───┴───────────────╮  │ 50,000 rows              10.0ms │
+│ Table: bench.baseline.orders               │  │ Table: bench.baseline.products │  ╰─────────────────────────────────╯
+│ Type: Sequential Scan                      │  │ Type: Sequential Scan          │
+│ Projections: customer_id, product_id,      │  │ Projections: product_id,       │
+│              amount                        │  │              category          │
+│ Filters: status != 'CANCELLED'             │  │ Row Groups Scanned: 1 / 1      │
+│ Dynamic Filters:                           │  │ 500 rows                   0µs │
+│ optional: customer_id IN PRF(customer_id), │  ╰────────────────────────────────╯
+│ optional: product_id IN PRF(product_id)    │
+│ Row Groups Scanned: 9 / 9                  │
+│ 960,159 rows                       120.0ms │
+╰────────────────────────────────────────────╯

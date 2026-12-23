@@ -1,0 +1,25 @@
+label = "Microsoft Fabric"
+baseline = "baseline"
+tuned = "clustered"
+
+[variants.baseline]
+schema = "baseline_${scale}"
+script = "load.sql"
+
+[variants.clustered]
+schema = "clustered_${scale}"
+script = "clustered.sql"
+compare_to = "baseline"
+
+# V-Order is on by default in a Warehouse and cannot be switched back on once disabled, so it is tested in the
+# lakehouse. Run lakehouse_vorder.py in a Fabric notebook first. The SQL analytics endpoint is read-only: no M1.
+[variants.lakehouse_plain]
+schema = "[${lakehouse}].bench_plain_${scale}"
+skip = ["M1"]
+manual = true
+
+[variants.lakehouse_vorder]
+schema = "[${lakehouse}].bench_vorder_${scale}"
+compare_to = "lakehouse_plain"
+skip = ["M1"]
+manual = true

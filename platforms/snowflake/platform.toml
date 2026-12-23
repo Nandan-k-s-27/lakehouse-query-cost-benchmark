@@ -1,0 +1,19 @@
+label = "Snowflake"
+baseline = "baseline"
+tuned = "clustered"
+
+[variants.baseline]
+schema = "${database}.baseline_${scale}"
+script = "load.sql"
+
+[variants.clustered]
+schema = "${database}.clustered_${scale}"
+script = "clustered.sql"
+compare_to = "baseline"
+
+# Needs Enterprise edition, so it is only built and run when you name it.
+[variants.search_optimization]
+schema = "${database}.search_optimization_${scale}"
+script = "search_optimization.sql"
+compare_to = "baseline"
+manual = true

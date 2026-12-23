@@ -1,0 +1,14 @@
+{
+  "session": "build-duckdb-clustered-20261223T061615Z",
+  "kind": "build",
+  "platform": "duckdb",
+  "started_at": "2026-12-23T06:16:15+00:00",
+  "orders": 1000000,
+  "variants": {
+    "clustered": "baseline"
+  },
+  "engine_version": "DuckDB 2.0.1",
+  "region": "local machine",
+  "compute": "4 threads, 2GB memory limit",
+  "host": "Windows AMD64, 8 logical CPUs"
+}

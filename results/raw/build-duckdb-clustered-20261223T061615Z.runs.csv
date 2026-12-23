@@ -1,0 +1,7 @@
+run_id,variant,query_id,phase,round,started_at,statement_id,client_ms,row_count,answer,detail
+build-duckdb-clustered-20261223T061615Z-0001,clustered,S01,build,0,2026-12-23T06:16:15.536+00:00,local-12,3.903,,ok,CREATE SCHEMA IF NOT EXISTS clustered
+build-duckdb-clustered-20261223T061615Z-0002,clustered,S02,build,0,2026-12-23T06:16:15.540+00:00,local-13,1511.009,,ok,CREATE OR REPLACE TABLE clustered.orders AS SELECT * FROM baseline.orders ORDER 
+build-duckdb-clustered-20261223T061615Z-0003,clustered,S03,build,0,2026-12-23T06:16:17.067+00:00,local-14,73.61,,ok,CREATE OR REPLACE VIEW clustered.customers AS SELECT * FROM baseline.customers
+build-duckdb-clustered-20261223T061615Z-0004,clustered,S04,build,0,2026-12-23T06:16:17.145+00:00,local-15,4.223,,ok,CREATE OR REPLACE VIEW clustered.customer_history AS SELECT * FROM baseline.cust
+build-duckdb-clustered-20261223T061615Z-0005,clustered,S05,build,0,2026-12-23T06:16:17.151+00:00,local-16,4.358,,ok,CREATE OR REPLACE VIEW clustered.products AS SELECT * FROM baseline.products
+build-duckdb-clustered-20261223T061615Z-0006,clustered,S06,build,0,2026-12-23T06:16:17.156+00:00,local-17,4.346,,ok,CREATE OR REPLACE VIEW clustered.orders_delta AS SELECT * FROM baseline.orders_d

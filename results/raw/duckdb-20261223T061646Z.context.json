@@ -1,0 +1,19 @@
+{
+  "session": "duckdb-20261223T061646Z",
+  "platform": "duckdb",
+  "started_at": "2026-12-23T06:16:46+00:00",
+  "orders": 1000000,
+  "measured_runs": 7,
+  "order_seed": 896148,
+  "baseline": "baseline",
+  "tuned": "clustered",
+  "variants": {
+    "baseline": null,
+    "clustered": "baseline"
+  },
+  "engine_version": "DuckDB 2.0.1",
+  "region": "local machine",
+  "compute": "4 threads, 2GB memory limit",
+  "host": "Windows AMD64, 8 logical CPUs",
+  "note": "taken while other programs kept the CPU and memory of the laptop full"
+}
