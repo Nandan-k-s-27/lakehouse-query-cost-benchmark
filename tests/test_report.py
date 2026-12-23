@@ -182,7 +182,7 @@ def test_headline_skips_newer_uncollected_or_partial_session(tmp_path):
 
     assert {p: s.name for p, s in headline(load_sessions(tmp_path)).items()} == {"snowflake": "snowflake-complete"}
     summary = build_summary(tmp_path)
-    assert "Skipped incomplete or uncollected 100M session(s)" in summary
+    assert "Newer 100M session(s) not used above" in summary
     assert "snowflake-uncollected" in summary and "snowflake-partial" in summary
 
 
@@ -343,7 +343,7 @@ def test_headline_prefers_a_fully_published_session(tmp_path):
     write_session(tmp_path, "snowflake-good", day=1)
     write_session(tmp_path, "snowflake-one-failure", day=2, change=fail_one)
     assert headline(load_sessions(tmp_path))["snowflake"].name == "snowflake-good"
-    [line] = [line for line in build_summary(tmp_path).splitlines() if line.startswith("*Skipped")]
+    [line] = [line for line in build_summary(tmp_path).splitlines() if line.startswith("*Newer 100M")]
     assert "snowflake-one-failure" in line and "snowflake-good" not in line
 
 

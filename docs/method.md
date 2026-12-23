@@ -23,7 +23,20 @@ Each orders file covers all 730 days, so no whole file can be skipped by date un
 3. The result cache is off, and the platform is asked to confirm it.
 4. One warm-up round, then seven measured rounds. Each round runs every query on every design once, in a new random order. The seed is saved.
 5. Report the median and the middle half of the runs, never the best run.
-6. Three hours of tuning per platform, logged in [tuning-log.md](tuning-log.md).
+6. A comparison needs at least seven measured runs of each design. With fewer, the ratio is shown with "too few runs" and no finding.
+7. Three hours of tuning per platform, logged in [tuning-log.md](tuning-log.md).
+
+## Interrupted sessions
+
+Every run is written to disk when it ends, so Ctrl+C or a crash loses at most the statement that was running. `bench run <platform> --resume results/raw/<session>.context.json` continues the session. Options that are left out keep their values.
+
+- **Everything that can change a time or a cost must be the same:** the query text, designs, engine version, compute, prices and their source, seed and timeout. A Snowflake patch release or an edited `price_source` is therefore refused too; start a new session.
+- **Caches may be cold again**, so each query that still has measured runs to do gets another warm-up. The summary says how often a session was resumed.
+- **A failed run is never repeated.** Trying again until it works would hide timeouts. Its cell shows "failed", and the session ends as `incomplete`.
+
+`--timeout` limits each statement, and is part of the session. A statement that reaches it is a failed run. Three failures in a row stop the session.
+
+The headline shows the newest session at 100 million orders in which every cell can be published. If there is none, it shows the newest complete session with its problems, and names the newer ones that it passed over.
 
 ## Time
 
@@ -50,7 +63,7 @@ Times are reported as medians, the typical run. Costs use the mean, because a bi
 |---|---|---|
 | Snowflake | `CREDITS_ATTRIBUTED_COMPUTE` plus query acceleration credits | Leaves out idle time and cloud services. Skips queries of about 100 ms or less. A gap between two queries in the same minute is charged to them |
 | Databricks | `active_usage_quantity` in `system.billing.attributed_cost`, or the `billing_by_principal` view for workspace admins | Beta. Leaves out idle time. It may be empty on Free Edition, and then only held cost is reported |
-| Fabric | `allocated_cpu_time_ms` ÷ 3,600,000 × 0.538 CU per vCore (CU-hours), the [published rate](https://learn.microsoft.com/en-us/fabric/enterprise/fabric-operations) | Valid only while query acceleration is off: with it, [the rate is 3.446](https://learn.microsoft.com/en-us/fabric/enterprise/fabric-operations). Compute is allocated in windows of at least a minute, so check the session total against the Capacity Metrics app within 14 days |
+| Fabric | `allocated_cpu_time_ms` ÷ 3,600,000 × 0.538 CU per vCore (CU-hours), the [published rate](https://learn.microsoft.com/en-us/fabric/enterprise/fabric-operations) | Valid only while query acceleration is off: with it, [the rate is 3.446](https://learn.microsoft.com/en-us/fabric/enterprise/fabric-operations). So this cost is reported only when the config states `query_acceleration = false` and Fabric reports no accelerated statement; otherwise it is left out, and removed if it was already saved. Compute is allocated in windows of at least a minute, so check the session total against the Capacity Metrics app within 14 days |
 
 **Fabric held cost is not comparable.** It multiplies time by the size of the capacity, but a warehouse can [burst](https://learn.microsoft.com/en-us/fabric/data-warehouse/burstable-capacity) above it (1 to 16 times on an F4) and pay that back later. Use metered cost for Fabric.
 

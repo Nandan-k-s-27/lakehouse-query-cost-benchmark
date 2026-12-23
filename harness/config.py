@@ -56,6 +56,13 @@ ALLOWED_KEYS: dict[str, frozenset[str]] = {
     ),
 }
 
+REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
+    "duckdb": (),
+    "snowflake": ("connection_name", "database", "warehouse"),
+    "databricks": ("warehouse_id", "catalog"),
+    "fabric": ("server", "warehouse", "lakehouse", "workspace_id", "lakehouse_id", "capacity"),
+}
+
 _IDENTIFIER_KEYS: dict[str, tuple[str, ...]] = {
     "snowflake": ("database", "warehouse"),
     "databricks": ("catalog",),
@@ -110,6 +117,10 @@ def load_config(platform: str) -> dict:
         not isinstance(config["threads"], int) or isinstance(config["threads"], bool) or config["threads"] <= 0
     ):
         raise SystemExit(f"[duckdb].threads in {path.name} must be a positive integer.")
+
+    absent = [key for key in REQUIRED_KEYS[platform] if key not in config]
+    if absent:
+        raise SystemExit(f"[{platform}] in {path.name} needs {', '.join(absent)}.")
 
     allow_dash = platform == "fabric"
     for key in _IDENTIFIER_KEYS.get(platform, ()):

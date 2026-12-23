@@ -26,6 +26,7 @@ from harness.runner import (
     CsvLog,
     ResumeError,
     Run,
+    SessionStopped,
     StoredSession,
     check_same,
     collect,
@@ -52,6 +53,14 @@ from harness.sqlfiles import (
 )
 
 RESULTS = ROOT / "results"
+DEFAULT_ORDERS = 1_000_000
+EXTRAS = {
+    "snowflake": "snowflake",
+    "databricks": "databricks",
+    "azure": "fabric",
+    "pyodbc": "fabric",
+    "matplotlib": "charts",
+}
 # Same limit as harness/adapters/databricks.py, checked here so that a bad --timeout costs no connection.
 LONGEST_TIMEOUT_SECONDS = {"databricks": 172_800}
 
@@ -80,6 +89,8 @@ def parse_orders(text: str) -> int:
         raise argparse.ArgumentTypeError(f"{text!r} is not a row count such as 1m or 100m") from None
     if value <= 0:
         raise argparse.ArgumentTypeError(f"{text!r} must be a positive row count such as 1m or 100m")
+    if value % 1_000:  # folders and schemas are named by thousands, so 100,500 would mean the 100k data
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number of thousands")
     return value
 
 
@@ -198,6 +209,15 @@ def verify(adapter: Adapter, schema: str, manifest: dict) -> list[str]:
             if actual != control[name]:
                 problems.append(f"{schema}.{table}: {name} is {actual}, expected {control[name]}")
     return problems
+
+
+def verify_loaded(adapter: Adapter, schema: str, manifest: dict) -> list[str]:
+    """Like `verify`, for a command that does not load the tables itself."""
+    try:
+        return verify(adapter, schema, manifest)
+    except Exception as error:
+        reason = adapter.redact(" ".join(str(error).split()))[:300]
+        raise SystemExit(f"cannot check the tables in {schema}; run `bench load` first ({reason})") from None
 
 
 def build(adapter: Adapter, platform: Platform, variant: Variant, orders: int, config: dict, out: Path) -> None:
@@ -346,7 +366,7 @@ def cmd_expected(args: argparse.Namespace) -> None:
     manifest = read_manifest(args.orders)
     require_published_data(manifest, args.orders)
     with adapter:
-        problems = verify(adapter, schema, manifest)
+        problems = verify_loaded(adapter, schema, manifest)
         if problems:
             raise SystemExit("\n".join(problems))
         for query in QUERY_IDS:
@@ -392,6 +412,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         _run(args)
     except ResumeError as error:
         raise SystemExit(f"cannot resume {args.resume}: {error}") from None
+    except SessionStopped as error:
+        raise SystemExit(str(error)) from None
 
 
 def _run(args: argparse.Namespace) -> None:
@@ -402,8 +424,9 @@ def _run(args: argparse.Namespace) -> None:
     longest = LONGEST_TIMEOUT_SECONDS.get(args.platform)
     if args.timeout and longest and args.timeout > longest:
         raise SystemExit(f"--timeout can be at most {longest} seconds on {args.platform}")
-    platform, config, adapter = open_platform(args.platform, args.orders)
     stored = load_resume(Path(args.resume)) if args.resume else None
+    args.orders = settle(stored.context if stored else None, "orders", args.orders, DEFAULT_ORDERS)
+    platform, config, adapter = open_platform(args.platform, args.orders)
     variants, only, measured, seed, timeout_s = run_options(args, platform, stored)
     require_yes(platform, args.yes, "runs billable queries")
     context = public_context(config) | ({"note": args.note} if args.note else {})
@@ -424,7 +447,7 @@ def _run(args: argparse.Namespace) -> None:
         if stored:
             check_same(stored.context, adapter.context())
         for variant in variants:
-            problems = verify(adapter, variant.schema, manifest)
+            problems = verify_loaded(adapter, variant.schema, manifest)
             if problems:
                 raise SystemExit("\n".join(problems))
         path = run_session(
@@ -442,8 +465,9 @@ def _run(args: argparse.Namespace) -> None:
             resume_from=stored.path if stored else None,
         )
     print(f"wrote {path}")
-    bad = [r for r in read_csv(path.with_name(path.name.replace(".context.json", ".runs.csv"))) if r["answer"] != "ok"]
-    if bad:
+    if json.loads(path.read_text("utf-8"))["status"] != "ok":  # a failed warm-up that was repeated does not count
+        runs = read_csv(path.with_name(path.name.replace(".context.json", ".runs.csv")))
+        bad = [r for r in runs if r["answer"] != "ok"]
         cells = sorted({f"{r['variant']} {r['query_id']} ({r['answer']})" for r in bad})
         raise SystemExit(f"{len(bad)} runs failed or gave a wrong answer: {', '.join(cells)}")
     if adapter.metrics_lag != "none":
@@ -478,6 +502,17 @@ def cmd_collect(args: argparse.Namespace) -> None:
         raise SystemExit(f"{len(failed)} of {len(paths)} sessions were not collected: {', '.join(failed)}")
 
 
+def save_plans(adapter: Adapter, platform: str, variant: Variant, folder: Path) -> None:
+    if "M1" not in variant.skip:
+        for sql in render(ROOT / "queries" / platform / "M1.setup.sql", platform=platform, schema=variant.schema):
+            adapter.execute(sql)
+    for query in QUERY_IDS:
+        if query not in variant.skip:
+            text, extension = adapter.explain(query_sql(platform, query, variant.schema, variant.name))
+            text = adapter.redact(text).rstrip() + "\n"  # plans are published
+            (folder / f"{query}.{extension}").write_text(text, encoding="utf-8", newline="\n")
+
+
 def cmd_plans(args: argparse.Namespace) -> None:
     platform, _, adapter = open_platform(args.platform, args.orders)
     require_yes(platform, args.yes, "clones tables for M1.setup and runs billable EXPLAIN statements")
@@ -488,15 +523,11 @@ def cmd_plans(args: argparse.Namespace) -> None:
         for variant in variants:
             folder = RESULTS / "plans" / args.platform / scale_name(args.orders) / variant.name
             folder.mkdir(parents=True, exist_ok=True)
-            if "M1" not in variant.skip:
-                setup_sql = ROOT / "queries" / args.platform / "M1.setup.sql"
-                for sql in render(setup_sql, platform=args.platform, schema=variant.schema):
-                    adapter.execute(sql)
-            for query in QUERY_IDS:
-                if query not in variant.skip:
-                    text, extension = adapter.explain(query_sql(args.platform, query, variant.schema, variant.name))
-                    text = adapter.redact(text).rstrip() + "\n"  # plans are published
-                    (folder / f"{query}.{extension}").write_text(text, encoding="utf-8", newline="\n")
+            try:
+                save_plans(adapter, args.platform, variant, folder)
+            except Exception as error:
+                reason = adapter.redact(" ".join(str(error).split()))[:300]
+                raise SystemExit(f"cannot save the plans of {variant.name}; is it loaded? ({reason})") from None
             print(f"wrote {folder}")
 
 
@@ -618,7 +649,7 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument(
                 "--orders",
                 type=parse_orders,
-                default=parse_orders("1m"),
+                default=DEFAULT_ORDERS,
                 help="data size, such as 1m or 100m (default: 1m)",
             )
         return command
@@ -636,6 +667,7 @@ def parser() -> argparse.ArgumentParser:
     load.add_argument("--yes", action="store_true", help="confirm that cloud uploads and billable DDL may run")
     add_out(load)
     run = add("run", cmd_run, "Run the benchmark and check every answer.")
+    run.set_defaults(orders=None)  # so that a resumed session can supply it
     run.add_argument("--variants", help="comma-separated designs")
     run.add_argument("--queries", help="comma-separated query ids")
     run.add_argument("--runs", type=int, help=f"measured runs per query (default: {MEASURED_RUNS})")
@@ -678,7 +710,13 @@ def main() -> None:
         if hasattr(stream, "reconfigure"):  # redirected output on Windows cannot encode every character
             stream.reconfigure(errors="backslashreplace")
     args = parser().parse_args()
-    args.function(args)
+    try:
+        args.function(args)
+    except ModuleNotFoundError as error:
+        package = (error.name or "").split(".")[0]
+        if package not in EXTRAS:
+            raise
+        raise SystemExit(f"{package} is not installed; run `uv sync --extra {EXTRAS[package]}`") from None
 
 
 if __name__ == "__main__":

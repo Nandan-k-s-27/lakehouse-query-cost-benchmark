@@ -21,7 +21,7 @@ _SECRET_VALUE = (
     r"(?:\[REDACTED\]"  # already masked, and an error text may pass through here twice
     r"|\{(?:[^}]|\}\})*(?:\}|$)"
     r"|\\\"[^\"]*(?:\"|$)"
-    r"|\"(?:[^\"\\]|\\.)*(?:\"|$)"
+    r"|\"(?:[^\"\\]|\\(?:[\s\S]|$))*(?:\"|$)"
     r"|'[^']*(?:'|$)"
     r"|[^\s;&\"']+)"
 )
@@ -42,7 +42,15 @@ _SECRET_PATTERNS = (
         r"\1\2[REDACTED]",
     ),
     # "unexpected token: 'FROM'" is an ordinary SQL error, so these need an equals sign or a quoted JSON name.
-    (re.compile(r"(?i)(?<![A-Za-z0-9_])(sig|token)(\s*=\s*)" + _SECRET_VALUE), r"\1\2[REDACTED]"),
+    # The longer names are the parts of a signed storage URL, which a failed download can quote.
+    (
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_])(sig|signature|credential|token|awsaccesskeyid|googleaccessid)(\s*=\s*)"
+            + _SECRET_VALUE
+        ),
+        r"\1\2[REDACTED]",
+    ),
+    (re.compile(r"\beyJ[\w-]{8,}(?:\.[\w-]*)*"), "[REDACTED]"),  # a JSON web token
     (re.compile(r"(?i)(\"token\\?\"\s*:\s*)" + _SECRET_VALUE), r"\1[REDACTED]"),
     (re.compile(r"dapi[A-Za-z0-9]{16,}"), "[REDACTED]"),
     (re.compile(r"(?<![\w.+%-])[\w.+%-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"), "[REDACTED]"),
@@ -151,6 +159,8 @@ class Adapter(ABC):
     def __init__(self, config: dict) -> None:
         self.config = config
         self._timeout_s: int | None = None
+        self._work_ms: float | None = None  # how long the last interruptible call took inside its thread
+        self.metering_rejected = False  # set by metrics(): costs of this session, saved ones too, are not valid
         self._abandoned = False  # a statement did not stop, and its thread still uses the connection
 
     def __enter__(self) -> Adapter:
@@ -228,14 +238,16 @@ class Adapter(ABC):
         errors: list[BaseException] = []
 
         def run() -> None:
+            started = time.perf_counter()  # in here, so that a busy machine's thread switches are not measured
             try:
                 results.append(work())
             except BaseException as error:
                 errors.append(error)
+            self._work_ms = (time.perf_counter() - started) * 1000
 
         thread = threading.Thread(target=run, daemon=True)
-        thread.start()
         try:
+            thread.start()  # inside, because an interrupt can arrive as soon as the thread runs
             while thread.is_alive():
                 thread.join(JOIN_SECONDS)
         except BaseException:
@@ -262,7 +274,10 @@ class Adapter(ABC):
 
     def execute(self, sql: str, tag: str = "", *, timeout_s: int | None = None) -> Result:
         with self._statement_timeout(timeout_s):
+            self._work_ms = None
             started = time.perf_counter()
             columns, rows, statement_id = self._run(sql, tag)
             client_ms = (time.perf_counter() - started) * 1000
+            if self._work_ms is not None:
+                client_ms = self._work_ms
         return Result(columns, rows, statement_id, client_ms)

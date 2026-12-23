@@ -22,6 +22,13 @@ VALID_SNOWFLAKE_TOML = (
 )
 
 
+VALID_FABRIC_TOML = (
+    '[fabric]\nserver = "s"\nwarehouse = "w"\nlakehouse = "l"\n'
+    'workspace_id = "i"\nlakehouse_id = "j"\ncapacity = "F4"\n'
+    'units_per_hour = 4\nunit_price_usd = 0.2\nprice_source = "p"\n'
+)
+
+
 def _write_config(monkeypatch, tmp_path, text: str) -> None:
     config = tmp_path / "bench.toml"
     config.write_text(text, encoding="utf-8")
@@ -140,8 +147,7 @@ def test_teardown_all_refused_cleanly_on_fabric(monkeypatch, tmp_path):
     _write_config(
         monkeypatch,
         tmp_path,
-        '[fabric]\nserver = "s"\nwarehouse = "w"\nlakehouse = "l"\n'
-        'units_per_hour = 4\nunit_price_usd = 0.2\nprice_source = "p"\n',
+        VALID_FABRIC_TOML,
     )
     monkeypatch.setattr(cli.adapters, "create", lambda *_: _NoConnectAdapter())
     with pytest.raises(SystemExit, match="--all is not supported"):
@@ -219,8 +225,7 @@ def test_example_config_parses_with_cloud_prices_commented_out():
 
 @pytest.mark.parametrize(("value", "ok"), [("false", True), ("true", True), ('"false"', False), ("0", False)])
 def test_fabric_query_acceleration_must_be_a_boolean(monkeypatch, tmp_path, value, ok):
-    prices = 'units_per_hour = 4\nunit_price_usd = 0.2\nprice_source = "p"\n'
-    _write_config(monkeypatch, tmp_path, f"[fabric]\n{prices}query_acceleration = {value}\n")
+    _write_config(monkeypatch, tmp_path, f"{VALID_FABRIC_TOML}query_acceleration = {value}\n")
     if ok:
         assert load_config("fabric")["query_acceleration"] is (value == "true")
     else:
@@ -234,8 +239,8 @@ def test_unknown_design_is_refused():
         cli.pick_variants(platform, "baseline,typo")
 
 
-@pytest.mark.parametrize("bad", ["0", "-1m", "-100"])
-def test_parse_orders_rejects_non_positive(bad):
+@pytest.mark.parametrize("bad", ["0", "-1m", "-100", "100500", "1"])
+def test_parse_orders_rejects_what_has_no_folder_name(bad):
     with pytest.raises(argparse.ArgumentTypeError):
         cli.parse_orders(bad)
 
@@ -612,7 +617,7 @@ def test_options_left_out_on_resume_keep_their_values(offline, stopped):
         (["--runs", "7"], "measured_runs 3, not 7"),
         (["--timeout", "10"], "timeout_s 9, not 10"),
         (["--seed", "1000001"], "order_seed"),
-        (["--orders", "1m"], "orders was 100000"),
+        (["--orders", "1m"], "orders 100000, not 1000000"),
     ],
 )
 def test_a_different_option_is_refused_before_connecting(offline, stopped, extra, match):
@@ -756,7 +761,7 @@ def test_a_folder_of_another_size_is_refused(monkeypatch, tmp_path, data):
         cli.read_manifest(100_500)
 
 
-@pytest.mark.parametrize(("orders", "match"), [("1001", "at least 100,000"), ("100500", "multiple of 500")])
+@pytest.mark.parametrize(("orders", "match"), [("99k", "at least 100,000"), ("101k", "multiple of 500")])
 def test_an_order_count_that_cannot_be_generated_is_one_line(monkeypatch, tmp_path, orders, match):
     monkeypatch.setattr(cli, "data_folder", lambda _orders: tmp_path)
     with pytest.raises(SystemExit, match=match):
@@ -851,3 +856,79 @@ def test_publish_collects_what_was_measured_and_reports_even_after_a_failure(ste
     with pytest.raises(SystemExit, match="without new metrics from: snowflake"):
         cli.cmd_publish(cli.parser().parse_args(["publish"]))
     assert steps == [("collect", "snowflake"), ("collect", "fabric"), ("report",), ("chart",)]
+
+
+# --- Common mistakes are one line ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("platform", "toml", "key"),
+    [
+        ("snowflake", VALID_SNOWFLAKE_TOML.replace('connection_name = "c"\n', ""), "connection_name"),
+        ("fabric", VALID_FABRIC_TOML.replace('capacity = "F4"\n', ""), "capacity"),
+        ("fabric", VALID_FABRIC_TOML.replace('lakehouse_id = "j"\n', ""), "lakehouse_id"),
+        ("databricks", VALID_SNOWFLAKE_TOML.replace("[snowflake]", "[databricks]"), "unknown key"),
+    ],
+)
+def test_a_missing_connection_key_is_named(monkeypatch, tmp_path, platform, toml, key):
+    _write_config(monkeypatch, tmp_path, toml)
+    with pytest.raises(SystemExit, match=key):
+        load_config(platform)
+
+
+def test_the_size_left_out_on_resume_keeps_its_value(offline, stopped):
+    bench("run", "snowflake", "--yes", "--resume", stopped)
+    assert json.loads(stopped.read_text("utf-8"))["status"] == "ok"
+
+
+def test_a_failed_warmup_that_was_repeated_does_not_fail_the_command(offline, stopped):
+    log = stopped.with_name(stopped.name.replace(".context.json", ".runs.csv"))
+    lines = log.read_text("utf-8").splitlines(keepends=True)
+    assert ",warmup,0," in lines[1] and ",ok," in lines[1]
+    log.write_text("".join([lines[0], lines[1].replace(",ok,", ",error,"), *lines[2:]]), encoding="utf-8", newline="\n")
+    bench(*RUN, "--resume", stopped)  # no SystemExit
+    assert json.loads(stopped.read_text("utf-8"))["status"] == "ok"
+
+
+def test_tables_that_are_not_loaded_are_one_line(offline, monkeypatch):
+    def missing(*_):
+        raise LookupError("no such table in PRIVATE")
+
+    monkeypatch.setattr(cli, "verify", missing)
+    with pytest.raises(SystemExit, match="run `bench load` first") as stop:
+        bench(*RUN)
+    assert "PRIVATE" not in str(stop.value)
+    monkeypatch.setattr(offline, "explain", missing)
+    monkeypatch.setattr(offline, "execute", missing)
+    with pytest.raises(SystemExit, match="is it loaded"):
+        bench("plans", "snowflake", "--orders", "100k", "--yes")
+
+
+def test_a_session_that_stops_itself_is_one_line(offline, monkeypatch):
+    def failing(*_args, **_options):
+        raise LookupError("warehouse is gone")
+
+    monkeypatch.setattr(offline, "execute", failing)
+    with pytest.raises(SystemExit, match="stopped after 3 failures in a row"):
+        bench(*RUN)
+
+
+@pytest.mark.parametrize(("module", "message"), [("pyodbc", "--extra fabric"), ("matplotlib.pyplot", "--extra charts")])
+def test_a_missing_optional_package_names_its_extra(monkeypatch, module, message):
+    def command(_args):
+        raise ModuleNotFoundError(f"No module named {module!r}", name=module)
+
+    monkeypatch.setattr(cli, "cmd_chart", command)
+    monkeypatch.setattr(cli.sys, "argv", ["bench", "chart"])
+    with pytest.raises(SystemExit, match=message):
+        cli.main()
+
+
+def test_a_bug_with_an_import_is_not_hidden(monkeypatch):
+    def command(_args):
+        raise ModuleNotFoundError("No module named 'harness.typo'", name="harness.typo")
+
+    monkeypatch.setattr(cli, "cmd_chart", command)
+    monkeypatch.setattr(cli.sys, "argv", ["bench", "chart"])
+    with pytest.raises(ModuleNotFoundError):
+        cli.main()

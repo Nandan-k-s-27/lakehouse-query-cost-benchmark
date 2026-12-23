@@ -247,6 +247,7 @@ class FabricAdapter(Adapter):
                         client.upload_data(stream, overwrite=True, max_concurrency=4)
 
     def metrics(self, statement_ids: Sequence[str], started_at: str) -> dict[str, Metrics]:
+        self.metering_rejected = False
         if not statement_ids:
             return {}
         found: dict[str, Metrics] = {}
@@ -276,6 +277,7 @@ class FabricAdapter(Adapter):
         elif accelerated:
             reason = "Fabric reports accelerated statements, although the config states query_acceleration = false"
         if reason:
+            self.metering_rejected = True  # an earlier collect may have saved a cost before this was known
             print(f"  no metered CU-hours: {reason}, and {CU_PER_VCORE} CU per vCore is wrong with acceleration")
             for metrics in found.values():
                 metrics.metered_units = None

@@ -14,7 +14,7 @@ import tempfile
 import threading
 from collections.abc import Iterable
 from contextlib import ExitStack, suppress
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -175,6 +175,10 @@ def timed_run(
         captured.update(statement_id=result.statement_id, client_ms=result.client_ms, row_count=0)
     check = _exec(adapter, query_sql(platform, "M1.verify", variant.schema), "", timeout_s)
     return result.statement_id, result.client_ms, 0, answers.check("M1", check.columns, check.rows)
+
+
+class SessionStopped(RuntimeError):
+    """Too many failures in a row. The runs so far are saved."""
 
 
 class ResumeError(ValueError):
@@ -509,7 +513,7 @@ def run_session(
                 )
                 failures = failures + 1 if run.answer == "error" else 0
                 if failures >= MAX_CONSECUTIVE_FAILURES:
-                    raise RuntimeError(f"stopped after {failures} failures in a row; the last was: {run.detail}")
+                    raise SessionStopped(f"stopped after {failures} failures in a row; the last was: {run.detail}")
                 if run.answer == "ok":
                     finished.add(step)
         status = "ok" if finished >= set(plan) else "incomplete"
@@ -577,7 +581,8 @@ def collect(adapter: Adapter, context_path: Path) -> tuple[int, int, int]:
     """Write the metrics file from the platform's history. Returns statements, found timings, found costs.
 
     History lags behind the run and later expires, so this may be repeated: values are merged per `run_id`, and
-    what the file already holds is kept when history omits it.
+    what the file already holds is kept when history omits it. The exception is a cost that the adapter now knows
+    to be wrong: it is removed.
     """
     context = json.loads(context_path.read_text("utf-8"))
     stem = context_path.name.removesuffix(".context.json")
@@ -604,6 +609,8 @@ def collect(adapter: Adapter, context_path: Path) -> tuple[int, int, int]:
                 "the file was kept"
             )
     merged_rows = [_merge_metric(row, old_by_id.get(row.run_id)) for row in rows]
+    if adapter.metering_rejected:
+        merged_rows = [replace(row, metered_units=None) for row in merged_rows]
     for row in merged_rows:
         _validate_metric(row)
     timed = sum(row.server_ms is not None for row in merged_rows)

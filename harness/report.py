@@ -404,7 +404,11 @@ def build_summary(raw: Path) -> str:
     skipped = _skipped_headline_sessions(sessions, chosen)
     if skipped:
         names = ", ".join(s.name for s in skipped)
-        lines += [f"*Skipped incomplete or uncollected 100M session(s) for headline selection: {names}.*", ""]
+        lines += [
+            "*Newer 100M session(s) not used above, because a result failed, was wrong, is incomplete or is not "
+            f"collected: {names}.*",
+            "",
+        ]
     lines += [
         "Prices are list prices. Compute sizes differ between platforms, so compare cost before runtime. "
         "Runtime tables show median (typical run); cost per 1,000 queries uses arithmetic mean compute/time "

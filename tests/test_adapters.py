@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import _thread
+import json
 import sys
 import threading
 import time
@@ -16,6 +17,7 @@ from harness.adapters.databricks import DatabricksAdapter
 from harness.adapters.duckdb import DuckDBAdapter
 from harness.adapters.fabric import FabricAdapter
 from harness.adapters.snowflake import SnowflakeAdapter
+from harness.runner import CsvLog, Run, collect
 from harness.sqlfiles import ROOT, Variant, render
 
 
@@ -698,6 +700,21 @@ def test_fabric_interrupt_cancels_and_waits_for_the_statement(monkeypatch, fabri
     assert events[-1] == "db"
 
 
+def test_an_interrupt_in_the_instant_a_statement_starts_still_cancels_it(monkeypatch, fabric):
+    events = []
+    fabric._db = SimpleNamespace(cursor=lambda: BlockingCursor(events), close=lambda: None)
+    real = threading.Thread.start
+
+    def start(self):
+        real(self)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    with pytest.raises(KeyboardInterrupt):
+        fabric.execute("SELECT 1")
+    assert "cancel" in events and events[-1] == "close"
+
+
 def test_fabric_leaves_a_statement_that_will_not_stop(monkeypatch, fabric):
     """Closing a handle that another thread is still using can crash the driver."""
     events, release = [], threading.Event()
@@ -722,8 +739,29 @@ def test_fabric_leaves_a_statement_that_will_not_stop(monkeypatch, fabric):
 
 def test_a_finished_statement_does_not_wait_for_the_next_check(fabric):
     attach(fabric, {"SELECT": (["a"], [(1,)])})
-    times = sorted(fabric.execute("SELECT 1").client_ms for _ in range(50))
-    assert times[25] < base.JOIN_SECONDS * 1000 / 2  # waiting a whole step would take at least twice as long
+    times = []
+    for _ in range(50):
+        started = time.perf_counter()
+        fabric.execute("SELECT 1")
+        times.append((time.perf_counter() - started) * 1000)
+    assert sorted(times)[25] < base.JOIN_SECONDS * 1000 / 2  # waiting a whole step would take at least twice as long
+
+
+@pytest.mark.parametrize("name", ["local", "fabric"])
+def test_a_slow_thread_switch_is_not_part_of_the_measured_time(monkeypatch, request, name):
+    adapter = request.getfixturevalue(name)
+    if name == "fabric":
+        attach(adapter, {"SELECT": (["a"], [(1,)])})
+    adapter.execute("SELECT 1")
+    real = threading.Thread.start
+
+    def start(self):
+        time.sleep(0.3)
+        real(self)
+        time.sleep(0.3)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    assert 0 < adapter.execute("SELECT 1").client_ms < 200
 
 
 def test_an_interrupt_stops_a_duckdb_query_at_once(local):
@@ -937,6 +975,13 @@ def test_fabric_refuses_unexpected_remote_files_before_uploading(monkeypatch, fa
         ("PWD='two words';UID=u", "two words"),
         ("Login failed for user jane.doe+x@example.co.uk.", "jane.doe"),
         ("tenant 72f988bf-86f1-41af-91ab-2d7cd011db47 not found", "72f988bf"),
+        ("GET https://b.example/f?X-Amz-Signature=0a1b2c&X-Amz-Date=1", "0a1b2c"),
+        ("GET https://b.example/f?X-Amz-Credential=AKIAEXAMPLE%2F2026", "AKIAEXAMPLE"),
+        ("GET https://b.example/f?X-Goog-Signature=0a1b2c", "0a1b2c"),
+        ("GET https://b.example/f?AWSAccessKeyId=AKIAEXAMPLE&Signature=x%2Fy", "AKIAEXAMPLE"),
+        ("rejected eyJhbGciOiJub25l.eyJzdWIiOiJ4In0.c2ln", "eyJ"),
+        ('{"password": "abc\\', "abc"),
+        ('{"password": "abc\\\ndef"}', "def"),
     ],
 )
 def test_redact_secrets_masks_more_forms(raw, secret):
@@ -1023,6 +1068,26 @@ def test_fabric_explain_never_changes_connection_between_on_and_off(monkeypatch,
     assert [[sql for sql, _ in log] for log in connections] == [
         ["SET SHOWPLAN_XML ON", "SELECT 1", "SET SHOWPLAN_XML OFF"]
     ]
+
+
+def test_a_saved_fabric_cost_is_removed_when_it_turns_out_wrong(fabric, tmp_path):
+    session = "fabric-20261224T000000Z"
+    path = tmp_path / f"{session}.context.json"
+    path.write_text(json.dumps({"session": session, "started_at": "2026-12-24T00:00:00+00:00"}), encoding="utf-8")
+    with CsvLog(tmp_path / f"{session}.runs.csv", Run) as log:
+        for n in (1, 2):
+            log.write(Run(f"r{n}", "baseline", "A1", "measured", n, "x", f"r{n}", 1.0, 1, "ok", ""))
+    first, second = ("r1", 2000, 3_600_000, 0, 0, 1.0), ("r2", 2000, 3_600_000, 0, 1, 1.0)
+
+    def collected(rows, setting):
+        fabric.config["query_acceleration"] = setting
+        attach(fabric, {"exec_requests_history": (["label"], rows)})
+        _, timed, metered = collect(fabric, path)
+        return timed, metered
+
+    assert collected([first], False) == (1, 1)  # the accelerated statement is not in the history yet
+    assert collected([first, second], False) == (2, 0)
+    assert collected([], True) == (2, 0)  # the history has expired, but the setting alone decides
 
 
 @pytest.mark.parametrize(
