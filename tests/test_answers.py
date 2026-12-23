@@ -163,7 +163,7 @@ def test_expected_answers_save_invalidates_cache(tmp_path):
     assert store.load("A1") == (["a"], [(1,)])
     store.save("A1", pa.table({"a": [2]}))
     assert store.load("A1") == (["a"], [(2,)])
-    assert not list(tmp_path.glob("*.partial*"))
+    assert [path.name for path in tmp_path.iterdir()] == ["A1.parquet"]
 
 
 def test_difference_hardening_types_tz_decimal_casing_and_duplicates():

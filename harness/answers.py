@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import math
-import os
-import tempfile
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -12,6 +10,8 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+from harness.records import atomic_open
 
 # Columns that hold a floating-point sum. Everything else must match exactly.
 FLOAT_COLUMNS = frozenset({"revenue"})
@@ -143,19 +143,8 @@ class ExpectedAnswers:
         self._cache: dict[str, tuple[list[str], list[tuple]]] = {}
 
     def save(self, query_id: str, table: pa.Table) -> None:
-        self.folder.mkdir(parents=True, exist_ok=True)
-        target = self.folder / f"{query_id}.parquet"
-        fd, temp_name = tempfile.mkstemp(prefix=f".{query_id}.", suffix=".parquet.tmp", dir=self.folder)
-        temp = Path(temp_name)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                pq.write_table(table, handle, compression="zstd")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp, target)
-        except BaseException:
-            temp.unlink(missing_ok=True)
-            raise
+        with atomic_open(self.folder / f"{query_id}.parquet", binary=True) as file:
+            pq.write_table(table, file, compression="zstd")
         self._cache.pop(query_id, None)
 
     def load(self, query_id: str) -> tuple[list[str], list[tuple]]:

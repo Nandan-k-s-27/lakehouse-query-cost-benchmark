@@ -176,18 +176,12 @@ def _query_path(platform: str, query_id: str, variant: str = "") -> Path:
         raise ValueError(f"unknown platform {platform!r}")
     if query_id not in QUERY_FILES:
         raise ValueError(f"unknown query {query_id!r}")
-    folder = (ROOT / "queries" / platform).resolve()
+    folder = ROOT / "queries" / platform
     if variant:
-        validate_identifier(variant, "variant", allow_dash=True)
-        override = (folder / variant / f"{query_id}.sql").resolve()
-        if not override.is_relative_to(folder):
-            raise ValueError(f"variant path escapes {folder}")
-        path = override if override.exists() else (folder / f"{query_id}.sql").resolve()
-    else:
-        path = (folder / f"{query_id}.sql").resolve()
-    if not path.is_relative_to(folder):
-        raise ValueError(f"query path escapes {folder}")
-    return path
+        override = folder / validate_identifier(variant, "variant", allow_dash=True) / f"{query_id}.sql"
+        if override.exists():
+            return override
+    return folder / f"{query_id}.sql"
 
 
 def query_sql(platform: str, query_id: str, schema: str, variant: str = "") -> str:

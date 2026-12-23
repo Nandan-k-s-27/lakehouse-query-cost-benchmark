@@ -10,7 +10,10 @@ from conftest import answer
 
 from harness.adapters.base import Adapter, Metrics
 from harness.answers import ExpectedAnswers
-from harness.runner import ResumeError, collect, read_csv, run_session, schedule
+from harness.collect import collect
+from harness.records import read_csv
+from harness.resume import ResumeError
+from harness.runner import run_session, schedule
 from harness.sqlfiles import QUERY_IDS, Variant, load_platform
 
 

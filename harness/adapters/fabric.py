@@ -9,7 +9,8 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from harness.adapters.base import Adapter, Metrics, _refuse_unexpected_files, _retry_idempotent
+from harness.adapters.base import Adapter, Metrics, refuse_unexpected_files, retry_idempotent
+from harness.sqlfiles import escape_sql_literal
 
 SQL_COPT_SS_ACCESS_TOKEN = 1256
 DRIVER = "ODBC Driver 18 for SQL Server"
@@ -37,7 +38,7 @@ def _odbc_escape(value: str) -> str:
 
 
 def _sql_literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
+    return f"'{escape_sql_literal(value)}'"
 
 
 def _strip_comments_and_literals(sql: str) -> str:
@@ -91,7 +92,6 @@ def _utc_cutoff(started_at: str) -> str:
 class FabricAdapter(Adapter):
     """Statements are found again through their label, because ODBC does not return the statement id."""
 
-    metered_unit = "CU-hour"
     metrics_lag = "a few minutes; check the total against the Capacity Metrics app within 14 days"
     setup_warning = (
         "setup.sql turns result set caching off for the whole warehouse {warehouse}, which affects every user of it. "
@@ -231,13 +231,13 @@ class FabricAdapter(Adapter):
             for folder in folders:
                 folder_path = f"{root}/{folder.name}"
                 try:
-                    paths = _retry_idempotent(
+                    paths = retry_idempotent(
                         lambda folder_path=folder_path: list(files.get_paths(path=folder_path, recursive=False))
                     )
                     present[folder] = {Path(p.name).name: p.content_length for p in paths if not p.is_directory}
                 except ResourceNotFoundError:
                     present[folder] = {}
-            _refuse_unexpected_files(folders, present)
+            refuse_unexpected_files(folders, present)
             for folder, local in folders.items():
                 for file in local:
                     if present[folder].get(file.name) == file.stat().st_size:

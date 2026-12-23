@@ -27,7 +27,7 @@ def _session(cells, note: str = "") -> Session:
 
 
 def test_chart_draws_valid_png_from_committed_session(tmp_path):
-    [session] = load_sessions(ROOT / "results/raw")
+    session = next(s for s in load_sessions(ROOT / "results/raw") if s.platform == "duckdb")
     out = tmp_path / "chart.png"
     draw(session, out)
     data = out.read_bytes()

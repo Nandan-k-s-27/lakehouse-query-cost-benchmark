@@ -4,41 +4,33 @@ from __future__ import annotations
 
 import argparse
 import difflib
-import json
 import os
 import sys
-import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pyarrow as pa
 
-from generator.generate import CONTROL_KEY, Scale, generate
+from generator.generate import Scale, generate
 from harness import adapters
 from harness.adapters.base import Adapter
 from harness.answers import ExpectedAnswers
-from harness.config import load_config, public_context
+from harness.collect import collect
+from harness.config import IDENTIFIER_KEYS, load_config, public_context
+from harness.loading import build, manifest_differences, verify
+from harness.records import context_paths, read_csv, read_json, runs_path, session_name, write_json, write_text
 from harness.report import build_summary, load_sessions
-from harness.runner import (
-    MEASURED_RUNS,
-    CsvLog,
+from harness.resume import (
     ResumeError,
-    Run,
-    SessionStopped,
     StoredSession,
     check_same,
-    collect,
     load_resume,
-    read_csv,
-    run_session,
-    schedule,
     session_settings,
     settle,
     steps_to_resume,
-    utc_now,
 )
+from harness.runner import MEASURED_RUNS, SessionStopped, run_session, schedule
 from harness.sqlfiles import (
     PLATFORMS,
     QUERY_IDS,
@@ -49,7 +41,6 @@ from harness.sqlfiles import (
     query_sql,
     render,
     scale_name,
-    template_statements,
 )
 
 RESULTS = ROOT / "results"
@@ -61,23 +52,6 @@ EXTRAS = {
     "pyodbc": "fabric",
     "matplotlib": "charts",
 }
-# Same limit as harness/adapters/databricks.py, checked here so that a bad --timeout costs no connection.
-LONGEST_TIMEOUT_SECONDS = {"databricks": 172_800}
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".partial")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def parse_orders(text: str) -> int:
@@ -113,34 +87,11 @@ def open_platform(name: str, orders: int) -> tuple[Platform, dict, Adapter]:
     config = load_config(name)
     if name == "duckdb":
         config = {"database": str(data_folder(orders) / "bench.duckdb"), **config}
-    try:
-        platform = load_platform(name, orders, config)
-    except KeyError as error:  # a schema name needs a config value that is not there
-        raise SystemExit(f"[{name}] in the config needs {error.args[0]}") from None
-    return platform, config, adapters.create(name, config)
+    return load_platform(name, orders, config), config, adapters.create(name, config)
 
 
 def teardown_values(platform_name: str, config: dict, orders: int) -> dict[str, str]:
-    required = {
-        "snowflake": ("database", "warehouse"),
-        "databricks": ("catalog",),
-        "fabric": ("warehouse", "lakehouse"),
-    }.get(platform_name, ())
-    missing = [key for key in required if key not in config]
-    if missing:
-        raise SystemExit(f"[{platform_name}] needs {', '.join(missing)} for teardown")
-    values = {"scale": scale_name(orders)}
-    for key in required:
-        values[key] = str(config[key])
-    return values
-
-
-def adapter_text(text: str, config: dict) -> str:
-    """Fill in the {warehouse}-style names of a warning or reminder."""
-    try:
-        return text.format_map(config)
-    except KeyError as error:
-        raise SystemExit(f"the config needs {error.args[0]}") from None
+    return {"scale": scale_name(orders)} | {key: config[key] for key in IDENTIFIER_KEYS[platform_name]}
 
 
 @contextmanager
@@ -156,59 +107,19 @@ def read_manifest(orders: int) -> dict:
     path = data_folder(orders) / "parquet" / "manifest.json"
     if not path.exists():
         raise SystemExit(f"{path} is missing. Run `bench generate --orders {scale_name(orders)}` first.")
-    manifest = json.loads(path.read_text("utf-8"))
+    manifest = read_json(path)
     if manifest["orders"] != orders:  # two sizes can share a folder name: 100,500 orders are also "100k"
         raise SystemExit(f"{path} holds {manifest['orders']:,} orders, not the {orders:,} that were asked for")
     return manifest
-
-
-def manifest_differences(ours: dict, published: dict) -> list[str]:
-    """File sizes may differ between Parquet writers. Everything else describes the rows and must be equal."""
-    if ours["chunks"] != published["chunks"]:
-        return [f"{ours['chunks']} chunks instead of {published['chunks']}, which gives different rows"]
-    problems = []
-    our_tables, pub_tables = ours["tables"], published["tables"]
-    for name in sorted(set(pub_tables) - set(our_tables)):
-        problems.append(f"{name}: missing from local manifest")
-    for name in sorted(set(our_tables) - set(pub_tables)):
-        problems.append(f"{name}: unexpected table not in published manifest")
-    for name in sorted(set(pub_tables) & set(our_tables)):
-        table, expected_table = our_tables[name], pub_tables[name]
-        for key, value in expected_table.items():
-            if key != "bytes" and table.get(key) != value:
-                problems.append(f"{name}.{key}: {table.get(key)} instead of {value}")
-    return problems
 
 
 def require_published_data(manifest: dict, orders: int) -> None:
     """Stop when this size has published fingerprints and the local files are not that data set."""
     published = RESULTS / "expected" / scale_name(orders) / "manifest.json"
     if published.exists():
-        drift = manifest_differences(manifest, json.loads(published.read_text("utf-8")))
+        drift = manifest_differences(manifest, read_json(published))
         if drift:
             raise SystemExit("local data does not match the published manifest:\n" + "\n".join(drift))
-
-
-def verify(adapter: Adapter, schema: str, manifest: dict) -> list[str]:
-    """Compare every loaded table with the generator's control totals."""
-    problems = []
-    for table, control in manifest["tables"].items():
-        names = ["rows", "key_sum"]
-        columns = ["COUNT(*)", f"SUM({CONTROL_KEY[table]})"]
-        if "min_ts" in control:  # timestamps and quantities catch a time zone shift or a damaged column
-            names += ["quantity_sum", "min_ts", "max_ts"]
-            columns += ["SUM(CAST(quantity AS BIGINT))", "MIN(order_ts)", "MAX(order_ts)"]
-        row = adapter.execute(f"SELECT {', '.join(columns)} FROM {schema}.{table}").rows[0]
-        for name, value in zip(names, row, strict=True):
-            if value is None:  # an empty table has no sum, minimum or maximum
-                actual = None
-            elif isinstance(value, datetime):
-                actual = value.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
-            else:
-                actual = int(value)
-            if actual != control[name]:
-                problems.append(f"{schema}.{table}: {name} is {actual}, expected {control[name]}")
-    return problems
 
 
 def verify_loaded(adapter: Adapter, schema: str, manifest: dict) -> list[str]:
@@ -216,73 +127,8 @@ def verify_loaded(adapter: Adapter, schema: str, manifest: dict) -> list[str]:
     try:
         return verify(adapter, schema, manifest)
     except Exception as error:
-        reason = adapter.redact(" ".join(str(error).split()))[:300]
+        reason = adapter.describe(error)
         raise SystemExit(f"cannot check the tables in {schema}; run `bench load` first ({reason})") from None
-
-
-def build(adapter: Adapter, platform: Platform, variant: Variant, orders: int, config: dict, out: Path) -> None:
-    """Create one physical design and record what building it took."""
-    started = datetime.now(UTC)
-    session = f"build-{platform.name}-{variant.name}-{started:%Y%m%dT%H%M%SZ}"
-    values = {
-        **adapter.script_values(),
-        "schema": variant.schema,
-        "baseline": platform.variants[platform.baseline].schema,
-    }
-    script = ROOT / "platforms" / platform.name / variant.script
-    # The log is published, so it holds the statement with placeholder names instead of paths and database names.
-    steps = list(zip(render(script, platform=platform.name, **values), template_statements(script), strict=True))
-    context = {
-        "session": session,
-        "kind": "build",
-        "platform": platform.name,
-        "status": "running",
-        "started_at": started.isoformat(timespec="seconds"),
-        "orders": orders,
-        "variants": {variant.name: variant.compare_to},
-        **adapter.context(),
-        **public_context(config),
-    }
-
-    def save_context(status: str) -> None:
-        context["status"] = status
-        _atomic_write_text(out / f"{session}.context.json", json.dumps(context, indent=2) + "\n")
-
-    out.mkdir(parents=True, exist_ok=True)
-    with CsvLog(out / f"{session}.runs.csv", Run) as log:
-        save_context("running")
-        status = "failed"
-        try:
-            for number, (sql, template) in enumerate(steps, start=1):
-                run_id, began = f"{session}-{number:04d}", utc_now()
-                summary = " ".join(template.split())[:80]
-                statement_id, client_ms, answer = "", None, "error"
-                try:
-                    result = adapter.execute(sql, run_id)
-                    statement_id, client_ms, answer = result.statement_id, round(result.client_ms, 3), "ok"
-                except BaseException as error:
-                    summary = f"{type(error).__name__}: {summary}"  # the message itself may name private objects
-                    raise
-                finally:
-                    log.write(
-                        Run(
-                            run_id,
-                            variant.name,
-                            f"S{number:02d}",
-                            "build",
-                            0,
-                            began,
-                            statement_id,
-                            client_ms,
-                            None,
-                            answer,
-                            summary,
-                        )
-                    )
-                print(f"  {client_ms / 1000:8.2f} s  {summary}", flush=True)
-            status = "ok"
-        finally:
-            save_context(status)
 
 
 def pick_variants(platform: Platform, names: str | None) -> list[Variant]:
@@ -325,7 +171,7 @@ def cmd_generate(args: argparse.Namespace) -> None:
     print(f"written to {out}")
     published = RESULTS / "expected" / scale_name(args.orders) / "manifest.json"
     if published.exists():
-        problems = manifest_differences(manifest, json.loads(published.read_text("utf-8")))
+        problems = manifest_differences(manifest, read_json(published))
         if problems:
             raise SystemExit("this is not the published data set:\n" + "\n".join(problems))
         print("every row matches the published data set")
@@ -340,7 +186,7 @@ def cmd_load(args: argparse.Namespace) -> None:
         setup = ROOT / "platforms" / args.platform / "setup.sql"
         if setup.exists() and not args.skip_setup:
             if adapter.setup_warning:
-                print(f"WARNING: {adapter_text(adapter.setup_warning, config)}", flush=True)
+                print(f"WARNING: {adapter.setup_warning.format_map(config)}", flush=True)
             with refusals_in_one_line(adapter):
                 for sql in render(setup, platform=args.platform, **adapter.script_values()):
                     adapter.execute(sql)
@@ -386,7 +232,7 @@ def cmd_expected(args: argparse.Namespace) -> None:
                 ]
             answers.save(query, pa.table(columns, names=result.columns))
             print(f"{query}: {len(result.rows):,} rows in {result.client_ms / 1000:.1f} s", flush=True)
-    _atomic_write_text(answers.folder / "manifest.json", json.dumps(manifest, indent=2) + "\n")
+    write_json(answers.folder / "manifest.json", manifest)
 
 
 def run_options(
@@ -421,12 +267,12 @@ def _run(args: argparse.Namespace) -> None:
         raise SystemExit("--runs must be at least 1")
     if args.timeout is not None and args.timeout <= 0:
         raise SystemExit("--timeout must be a positive number of seconds")
-    longest = LONGEST_TIMEOUT_SECONDS.get(args.platform)
-    if args.timeout and longest and args.timeout > longest:
-        raise SystemExit(f"--timeout can be at most {longest} seconds on {args.platform}")
     stored = load_resume(Path(args.resume)) if args.resume else None
     args.orders = settle(stored.context if stored else None, "orders", args.orders, DEFAULT_ORDERS)
     platform, config, adapter = open_platform(args.platform, args.orders)
+    longest = adapter.longest_timeout_s
+    if args.timeout and longest and args.timeout > longest:
+        raise SystemExit(f"--timeout can be at most {longest} seconds on {args.platform}")
     variants, only, measured, seed, timeout_s = run_options(args, platform, stored)
     require_yes(platform, args.yes, "runs billable queries")
     context = public_context(config) | ({"note": args.note} if args.note else {})
@@ -465,8 +311,8 @@ def _run(args: argparse.Namespace) -> None:
             resume_from=stored.path if stored else None,
         )
     print(f"wrote {path}")
-    if json.loads(path.read_text("utf-8"))["status"] != "ok":  # a failed warm-up that was repeated does not count
-        runs = read_csv(path.with_name(path.name.replace(".context.json", ".runs.csv")))
+    if read_json(path)["status"] != "ok":  # a failed warm-up that was repeated does not count
+        runs = read_csv(runs_path(path))
         bad = [r for r in runs if r["answer"] != "ok"]
         cells = sorted({f"{r['variant']} {r['query_id']} ({r['answer']})" for r in bad})
         raise SystemExit(f"{len(bad)} runs failed or gave a wrong answer: {', '.join(cells)}")
@@ -478,24 +324,20 @@ def cmd_collect(args: argparse.Namespace) -> None:
     if args.platform == "duckdb":
         raise SystemExit("DuckDB metrics are recorded inline during `bench run`.")
     refuse_cloud_in_ci(args.platform)
-    paths = [
-        p
-        for p in sorted(args.out.glob("*.context.json"))
-        if json.loads(p.read_text("utf-8"))["platform"] == args.platform
-    ]
+    paths = [p for p in context_paths(args.out) if read_json(p)["platform"] == args.platform]
     if args.session:
-        paths = [p for p in paths if p.name == f"{args.session}.context.json"]
+        paths = [p for p in paths if session_name(p) == args.session]
     if not paths:
         raise SystemExit(f"no {args.platform} session found in {args.out}")
     failed = []
     with adapters.create(args.platform, load_config(args.platform)) as adapter:
         for path in paths:
-            session = path.name.removesuffix(".context.json")
+            session = session_name(path)
             try:
                 total, timed, metered = collect(adapter, path)
             except Exception as error:  # one expired or damaged session must not block the others
                 failed.append(session)
-                print(f"{session}: not collected: {adapter.redact(' '.join(str(error).split()))}")
+                print(f"{session}: not collected: {adapter.describe(error)}")
                 continue
             print(f"{session}: {total} statements, {timed} timed, {metered} metered")
     if failed:
@@ -526,7 +368,7 @@ def cmd_plans(args: argparse.Namespace) -> None:
             try:
                 save_plans(adapter, args.platform, variant, folder)
             except Exception as error:
-                reason = adapter.redact(" ".join(str(error).split()))[:300]
+                reason = adapter.describe(error)
                 raise SystemExit(f"cannot save the plans of {variant.name}; is it loaded? ({reason})") from None
             print(f"wrote {folder}")
 
@@ -534,7 +376,7 @@ def cmd_plans(args: argparse.Namespace) -> None:
 def cmd_report(args: argparse.Namespace) -> None:
     path, built = RESULTS / "summary.md", build_summary(RESULTS / "raw")
     if not args.check:
-        _atomic_write_text(path, built)
+        write_text(path, built)
         print(f"wrote {path}")
         return
     committed = path.read_text("utf-8") if path.exists() else ""
@@ -587,8 +429,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
 
 
 def cmd_publish(args: argparse.Namespace) -> None:
-    contexts = [json.loads(p.read_text("utf-8")) for p in sorted((RESULTS / "raw").glob("*.context.json"))]
-    measured = {context["platform"] for context in contexts}
+    measured = {read_json(path)["platform"] for path in context_paths(RESULTS / "raw")}
     failed = []
     for name in PLATFORMS:
         if name in measured and name != "duckdb":
@@ -605,27 +446,22 @@ def cmd_publish(args: argparse.Namespace) -> None:
 
 def cmd_teardown(args: argparse.Namespace) -> None:
     platform, config, adapter = open_platform(args.platform, args.orders)
-    base = ROOT / "platforms" / args.platform
+    folder = ROOT / "platforms" / args.platform
     scale = scale_name(args.orders)
-    if args.all:
-        script = base / "teardown_all.sql"
-        if not script.exists():
-            if (base / "teardown.sql").exists():
-                raise SystemExit(
-                    f"--all is not supported on {platform.label}; omit --all to remove {scale} only, "
-                    "and remove shared workspace items manually"
-                )
-            raise SystemExit(f"nothing to remove on {platform.label}; delete {data_folder(args.orders)} yourself")
-    else:
-        script = base / "teardown.sql"
-        if not script.exists():
-            raise SystemExit(f"nothing to remove on {platform.label}; delete {data_folder(args.orders)} yourself")
+    script = folder / ("teardown_all.sql" if args.all else "teardown.sql")
+    if not script.exists():
+        if (folder / "teardown.sql").exists():
+            raise SystemExit(
+                f"--all is not supported on {platform.label}; omit --all to remove {scale} only, "
+                "and remove shared workspace items manually"
+            )
+        raise SystemExit(f"nothing to remove on {platform.label}; delete {data_folder(args.orders)} yourself")
     statements = render(script, platform=args.platform, **teardown_values(args.platform, config, args.orders))
     if args.all:
         print(f"WARNING: --all removes cross-scale objects on {platform.label}, not just {scale}.")
     print("\n".join(statements))
     for reminder in adapter.teardown_reminders:
-        print(f"REMINDER: {adapter_text(reminder, config)}")
+        print(f"REMINDER: {reminder.format_map(config)}")
     if not args.yes:
         raise SystemExit("nothing was removed; add --yes to run the statements above")
     with adapter:

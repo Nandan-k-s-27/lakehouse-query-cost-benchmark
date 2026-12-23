@@ -13,6 +13,7 @@ from pathlib import Path
 import duckdb
 
 from harness.adapters.base import Adapter, Metrics
+from harness.sqlfiles import escape_sql_literal, split_statements
 
 
 class DuckDBAdapter(Adapter):
@@ -96,21 +97,14 @@ class DuckDBAdapter(Adapter):
         self._data = data
 
     def script_values(self) -> dict[str, str]:
-        return {} if self._data is None else {"files": self._data.resolve().as_posix().replace("'", "''")}
+        return {} if self._data is None else {"files": escape_sql_literal(self._data.resolve().as_posix())}
 
     def metrics(self, statement_ids: Sequence[str], started_at: str) -> dict[str, Metrics]:
         return {}  # In-process: the client time is the engine time.
 
     def explain(self, sql: str) -> tuple[str, str]:
-        stripped = sql.lstrip()
-        while stripped.startswith(("--", "/*")):
-            if stripped.startswith("--"):
-                newline = stripped.find("\n")
-                stripped = "" if newline < 0 else stripped[newline + 1 :].lstrip()
-            else:
-                end = stripped.find("*/", 2)
-                stripped = "" if end < 0 else stripped[end + 2 :].lstrip()
-        first_word = stripped.split(None, 1)[0].upper() if stripped else ""
+        [statement] = split_statements(sql)  # without its comments
+        first_word = statement.split(None, 1)[0].upper()
         # Never execute mutating DML during explain().
         prefix = "EXPLAIN" if first_word in {"MERGE", "INSERT", "UPDATE", "DELETE"} else "EXPLAIN ANALYZE"
         rows = self._query(f"{prefix} {sql}")[1]

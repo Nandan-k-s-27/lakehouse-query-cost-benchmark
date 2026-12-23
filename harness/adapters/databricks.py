@@ -10,14 +10,13 @@ from harness.adapters.base import (
     BENCHMARK_COMMENT,
     Adapter,
     Metrics,
-    _refuse_unexpected_files,
-    _retry_idempotent,
+    refuse_unexpected_files,
+    retry_idempotent,
 )
 
 # The first needs account admin rights. The second holds the same rows for workspace admins.
 COST_TABLES = ("system.billing.attributed_cost", "system.billing_by_principal.attributed_cost")
 BATCH_SIZE = 50
-LONGEST_TIMEOUT_SECONDS = 172_800  # the documented range of STATEMENT_TIMEOUT ends at two days
 _UNKNOWN = object()
 _UNREADABLE_MARKERS = (
     "permission",
@@ -52,7 +51,7 @@ def _is_unreadable_error(error: Exception) -> bool:
 
 
 class DatabricksAdapter(Adapter):
-    metered_unit = "DBU"
+    longest_timeout_s = 172_800  # the documented range of STATEMENT_TIMEOUT ends at two days
     metrics_lag = "minutes for timings and up to 24 hours for cost"
 
     def __init__(self, config: dict) -> None:
@@ -97,7 +96,7 @@ class DatabricksAdapter(Adapter):
                 rows = [tuple(row) for row in cursor.fetchall()] if columns else []
                 return columns, rows, cursor.query_id
             except Exception:
-                raise
+                raise  # the statement has already ended
             except BaseException:
                 # An interrupt leaves the statement running. Cancel here and not in a signal handler, which could
                 # start this request in the middle of another one on the same connection.
@@ -115,8 +114,8 @@ class DatabricksAdapter(Adapter):
     @contextmanager
     def _statement_timeout(self, timeout_s: int | None) -> Iterator[None]:
         """The limit is a session setting, so set it before the measured time starts and reset it afterwards."""
-        if timeout_s is not None and (type(timeout_s) is not int or not 1 <= timeout_s <= LONGEST_TIMEOUT_SECONDS):
-            raise ValueError(f"a Databricks timeout must be 1 to {LONGEST_TIMEOUT_SECONDS} whole seconds")
+        if timeout_s is not None and (type(timeout_s) is not int or not 1 <= timeout_s <= self.longest_timeout_s):
+            raise ValueError(f"a Databricks timeout must be 1 to {self.longest_timeout_s} whole seconds")
         self._set_session_timeout(timeout_s)
         try:
             yield
@@ -167,9 +166,9 @@ class DatabricksAdapter(Adapter):
         for folder in folders:
             target = f"{self._files}/{folder.name}"
             self._client.files.create_directory(target)
-            entries = _retry_idempotent(lambda target=target: list(self._client.files.list_directory_contents(target)))
+            entries = retry_idempotent(lambda target=target: list(self._client.files.list_directory_contents(target)))
             present[folder] = {f.name: f.file_size for f in entries}
-        _refuse_unexpected_files(folders, present)
+        refuse_unexpected_files(folders, present)
         for folder, files in folders.items():
             for file in files:
                 if present[folder].get(file.name) != file.stat().st_size:
@@ -189,7 +188,7 @@ class DatabricksAdapter(Adapter):
                     batch = statement_ids[first : first + BATCH_SIZE]
                     ids = ", ".join(_sql_literal(statement_id) for statement_id in batch)
                     query_sql = COST_SQL.format(table=table, started_at=started_literal, ids=ids)
-                    rows = _retry_idempotent(lambda query_sql=query_sql: self._query(query_sql)[1])
+                    rows = retry_idempotent(lambda query_sql=query_sql: self._query(query_sql)[1])
                     for statement_id, dbu in rows:
                         if dbu is not None:
                             totals[statement_id] = totals.get(statement_id, 0.0) + float(dbu)
@@ -212,7 +211,7 @@ class DatabricksAdapter(Adapter):
             batch = list(statement_ids[first : first + BATCH_SIZE])
             token = None
             while True:
-                page = _retry_idempotent(
+                page = retry_idempotent(
                     lambda batch=batch, token=token: self._client.query_history.list(
                         filter_by=QueryFilter(statement_ids=batch),
                         include_metrics=True,

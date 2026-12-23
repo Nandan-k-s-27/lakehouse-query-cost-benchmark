@@ -80,7 +80,7 @@ def redact_secrets(text: str) -> str:
     return result
 
 
-def _refuse_unexpected_files(local: Mapping[Path, list[Path]], remote: Mapping[Path, Mapping[str, int]]) -> None:
+def refuse_unexpected_files(local: Mapping[Path, list[Path]], remote: Mapping[Path, Mapping[str, int]]) -> None:
     """The load reads whole folders, so a Parquet file left by an earlier data set would be loaded as well."""
     found = [
         f"{folder.name}/{name}"
@@ -102,7 +102,7 @@ def _is_transient(error: Exception) -> bool:
     return any(marker in message for marker in _TRANSIENT_MARKERS)
 
 
-def _retry_idempotent[T](fn: Callable[[], T], *, attempts: int = 3, base_delay: float = 0.5) -> T:
+def retry_idempotent[T](fn: Callable[[], T], *, attempts: int = 3, base_delay: float = 0.5) -> T:
     """Retry genuinely transient failures on idempotent read/metadata calls only.
 
     Never wrap non-idempotent DDL or DML (such as M1 MERGE) in this helper.
@@ -150,8 +150,8 @@ class Metrics:
 class Adapter(ABC):
     """Use as a context manager. `config` is this platform's section of bench.toml."""
 
-    metered_unit: str | None = None
     metrics_lag = "none"
+    longest_timeout_s: int | None = None
     # Printed before setup.sql runs and after the teardown statements. {warehouse} and so on come from the config.
     setup_warning: str | None = None
     teardown_reminders: tuple[str, ...] = ()
@@ -227,6 +227,10 @@ class Adapter(ABC):
             if len(value) >= _SHORTEST_PRIVATE_VALUE:
                 text = re.sub(rf"(?<!\w){re.escape(value)}(?!\w)", "[REDACTED]", text, flags=re.IGNORECASE)
         return redact_secrets(text)
+
+    def describe(self, error: Exception) -> str:
+        """An error in one short line that may be published."""
+        return self.redact(" ".join(str(error).split()))[:300]
 
     def _interruptible[T](self, work: Callable[[], T], cancel: Callable[[], object]) -> T:
         """Run a blocking driver call so that an interrupt can stop it.

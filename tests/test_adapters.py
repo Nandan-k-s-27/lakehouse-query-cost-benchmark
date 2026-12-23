@@ -17,7 +17,8 @@ from harness.adapters.databricks import DatabricksAdapter
 from harness.adapters.duckdb import DuckDBAdapter
 from harness.adapters.fabric import FabricAdapter
 from harness.adapters.snowflake import SnowflakeAdapter
-from harness.runner import CsvLog, Run, collect
+from harness.collect import collect
+from harness.records import CsvLog, Run
 from harness.sqlfiles import ROOT, Variant, render
 
 
@@ -107,11 +108,14 @@ def test_snowflake_metrics(snowflake):
 
 
 def test_snowflake_upload_quotes_the_local_path(snowflake, tmp_path):
-    (tmp_path / "my data" / "orders").mkdir(parents=True)
+    folder = tmp_path / "my d'ata" / "orders"
+    folder.mkdir(parents=True)
+    (folder / "a.parquet").write_bytes(b"x")
     log = attach(snowflake, {})
-    snowflake.upload(tmp_path / "my data", "1m")
-    assert log[0][0].startswith("PUT 'file://") and "/my data/orders/*.parquet'" in log[0][0]
-    assert "@DB.files.parquet/1m/orders/" in log[0][0]
+    snowflake.upload(tmp_path / "my d'ata", "1m")
+    put = log[-1][0]
+    assert put.startswith("PUT 'file://") and "/my d\\'ata/orders/a.parquet'" in put
+    assert "@DB.files.parquet/1m/orders/" in put
 
 
 def test_snowflake_exact_warehouse_match_and_verify_ownership(snowflake):
@@ -434,7 +438,7 @@ def test_retry_idempotent_retries_transient_only(monkeypatch):
             raise TimeoutError("429 throttle")
         return "ok"
 
-    assert base._retry_idempotent(flaky, attempts=3, base_delay=0.01) == "ok"
+    assert base.retry_idempotent(flaky, attempts=3, base_delay=0.01) == "ok"
     assert attempts["n"] == 3
 
     calls = {"n": 0}
@@ -444,7 +448,7 @@ def test_retry_idempotent_retries_transient_only(monkeypatch):
         raise ValueError("syntax error")
 
     with pytest.raises(ValueError, match="syntax error"):
-        base._retry_idempotent(permanent, attempts=3, base_delay=0.01)
+        base.retry_idempotent(permanent, attempts=3, base_delay=0.01)
     assert calls["n"] == 1
 
 

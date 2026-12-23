@@ -4,8 +4,8 @@ import json
 
 import pytest
 
+from harness.records import CsvLog, Metric, Run
 from harness.report import MISSING, build_summary, headline, load_sessions
-from harness.runner import CsvLog, Metric, Run
 from harness.sqlfiles import QUERY_IDS, ROOT
 
 

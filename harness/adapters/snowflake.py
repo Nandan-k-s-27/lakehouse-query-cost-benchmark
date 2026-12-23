@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -10,26 +9,12 @@ from harness.adapters.base import (
     BENCHMARK_COMMENT,
     Adapter,
     Metrics,
-    _refuse_unexpected_files,
-    _retry_idempotent,
+    refuse_unexpected_files,
+    retry_idempotent,
 )
 from harness.sqlfiles import Variant
 
 METRICS_BATCH_SIZE = 200
-_SIMPLE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
-
-
-def _quote_ident(name: str) -> str:
-    if name.startswith('"') and name.endswith('"') and len(name) >= 2:
-        inner = name[1:-1].replace('""', '"')
-        return '"' + inner.replace('"', '""') + '"'
-    return name if _SIMPLE_IDENT.fullmatch(name) else '"' + name.replace('"', '""') + '"'
-
-
-def _object_match_name(name: str) -> str:
-    if name.startswith('"') and name.endswith('"') and len(name) >= 2:
-        return name[1:-1].replace('""', '"')
-    return name.upper()
 
 
 def _monitor_name(warehouse: dict) -> str | None:
@@ -52,7 +37,6 @@ WHERE q.start_time >= DATEADD(HOUR, -1, %s::TIMESTAMP_TZ)
 
 
 class SnowflakeAdapter(Adapter):
-    metered_unit = "credit"
     metrics_lag = "up to 45 minutes for timings and up to 8 hours for credits"
 
     def __init__(self, config: dict) -> None:
@@ -71,7 +55,7 @@ class SnowflakeAdapter(Adapter):
         try:
             self._warehouse = self.config["warehouse"]
             if self._find_object("WAREHOUSES", self._warehouse) is not None:
-                self._query(f"USE WAREHOUSE {_quote_ident(self._warehouse)}")
+                self._query(f"USE WAREHOUSE {self._warehouse}")
         except Exception:
             self._db.close()
             raise
@@ -96,10 +80,9 @@ class SnowflakeAdapter(Adapter):
         columns, rows, _ = self._query(f"SHOW {kind} LIKE %s", (name,))
         if not rows:
             return None
-        target = _object_match_name(name)
-        name_idx = columns.index("name")
-        for row in rows:
-            if row[name_idx] == target:
+        position = columns.index("name")
+        for row in rows:  # LIKE treats an underscore as any character, so the pattern can match other names too
+            if row[position] == name.upper():
                 return dict(zip(columns, row, strict=True))
         return None
 
@@ -193,17 +176,10 @@ class SnowflakeAdapter(Adapter):
     def upload(self, data: Path, scale: str) -> None:
         self._files = f"{self.config['database']}.files.parquet/{scale}"
         folders = {p: sorted(p.glob("*.parquet")) for p in sorted(data.iterdir()) if p.is_dir()}
-        present = {folder: self._staged_files(folder.name) for folder, files in folders.items() if files}
-        _refuse_unexpected_files(folders, present)
+        present = {folder: self._staged_files(folder.name) for folder in folders}
+        refuse_unexpected_files(folders, present)
         for folder, files in folders.items():
             stage = f"@{self._files}/{folder.name}/"
-            if not files:
-                source = f"{folder.resolve().as_posix()}/*.parquet".replace("'", "\\'")
-                self._query(
-                    f"PUT 'file://{source}' {stage} "
-                    "AUTO_COMPRESS = FALSE SOURCE_COMPRESSION = NONE PARALLEL = 8 OVERWRITE = FALSE"
-                )
-                continue
             for file in files:
                 if present[folder].get(file.name) == file.stat().st_size:
                     continue
@@ -220,7 +196,7 @@ class SnowflakeAdapter(Adapter):
         for first in range(0, len(statement_ids), METRICS_BATCH_SIZE):
             batch = statement_ids[first : first + METRICS_BATCH_SIZE]
             sql = HISTORY_SQL.format(placeholders=", ".join(["%s"] * len(batch)))
-            rows = _retry_idempotent(lambda sql=sql, batch=batch: self._query(sql, (started_at, *batch))[1])
+            rows = retry_idempotent(lambda sql=sql, batch=batch: self._query(sql, (started_at, *batch))[1])
             for row in rows:
                 query_id, execution, compilation, scanned, read, total, spilled, credits = row
                 # Heuristic: a result served from cache scans nothing and executes in 0 ms;

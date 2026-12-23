@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import math
 import warnings
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from harness.runner import MEASURED_RUNS, read_csv
+from harness.records import context_paths, metrics_path, read_csv, read_json, runs_path
+from harness.runner import MEASURED_RUNS
 from harness.sqlfiles import QUERY_IDS
 from harness.stats import Spread, median_ratio_interval, spread, verdict
 
@@ -89,6 +89,8 @@ def _cell(runs: list[dict], metrics: dict[str, dict], expected_runs: int) -> Cel
     rounds = [int(run["round"]) for run in measured]
     if len(rounds) != len(set(rounds)):
         return Cell(problem="duplicate round")
+    if set(rounds) != set(range(1, expected_runs + 1)):  # before and after are compared round by round
+        return Cell(problem="incomplete")
     rows = [metrics.get(run["run_id"]) for run in measured]
     if any(row is None or not row["server_ms"] for row in rows):
         return Cell(problem="not collected")
@@ -129,19 +131,17 @@ def _unique_by_run_id(rows: list[dict[str, str]], path: Path) -> dict[str, dict[
 def load_sessions(raw: Path) -> list[Session]:
     """Benchmark sessions in name order, so the report does not depend on the file system."""
     sessions = []
-    for path in sorted(raw.glob("*.context.json")):
-        context = json.loads(path.read_text("utf-8"))
+    for path in context_paths(raw):
+        context = read_json(path)
         if context.get("kind") == "build":
             continue
-        stem = path.name.removesuffix(".context.json")
-        runs_path = path.with_name(f"{stem}.runs.csv")
-        if not runs_path.exists():
-            warnings.warn(f"skipping orphan context file {path.name}: missing {runs_path.name}", stacklevel=2)
+        runs_file, metrics_file = runs_path(path), metrics_path(path)
+        if not runs_file.exists():
+            warnings.warn(f"skipping orphan context file {path.name}: missing {runs_file.name}", stacklevel=2)
             continue
-        metrics_path = path.with_name(f"{stem}.metrics.csv")
-        metrics = _unique_by_run_id(read_csv(metrics_path), metrics_path) if metrics_path.exists() else {}
-        runs = read_csv(runs_path)
-        _unique_by_run_id(runs, runs_path)
+        metrics = _unique_by_run_id(read_csv(metrics_file), metrics_file) if metrics_file.exists() else {}
+        runs = read_csv(runs_file)
+        _unique_by_run_id(runs, runs_file)
         groups = defaultdict(list)
         for run in runs:
             groups[run["variant"], run["query_id"]].append(run)
@@ -203,7 +203,7 @@ def _table(header: list[str], rows: list[list[str]]) -> list[str]:
     return ["| " + " | ".join(line) + " |" for line in (header, align, *rows)] + [""]
 
 
-def _seconds(value: float) -> str:
+def format_seconds(value: float) -> str:
     return f"{value:.3f}" if value < 1 else f"{value:.2f}" if value < 100 else f"{value:.0f}"
 
 
@@ -241,26 +241,6 @@ def _context_line(context: dict) -> str:
     return f"{context['started_at'][:10]}; {context['orders']:,} orders; " + "; ".join(parts)
 
 
-def _compare(before: Cell, after: Cell) -> tuple[float, float, float, bool]:
-    """Compare two cells, pairing by benchmark round when round numbers align."""
-    paired = (
-        bool(before.times_by_round)
-        and len(before.times_by_round) == len(before.seconds)
-        and len(after.times_by_round) == len(after.seconds)
-        and set(before.times_by_round) == set(after.times_by_round)
-    )
-    if paired:
-        rounds = sorted(before.times_by_round)
-        ratio, low, high = median_ratio_interval(
-            [before.times_by_round[r] for r in rounds],
-            [after.times_by_round[r] for r in rounds],
-            paired=True,
-        )
-        return ratio, low, high, True
-    ratio, low, high = median_ratio_interval(before.seconds, after.seconds, paired=False)
-    return ratio, low, high, False
-
-
 def _session_section(session: Session) -> list[str]:
     context = session.context
     lines = [f"### {session.name}", "", _context_line(context) + ".", ""]
@@ -278,8 +258,8 @@ def _session_section(session: Session) -> list[str]:
                 [
                     query,
                     variant,
-                    _seconds(cell.time.median),
-                    f"{_seconds(cell.time.q1)} to {_seconds(cell.time.q3)}",
+                    format_seconds(cell.time.median),
+                    f"{format_seconds(cell.time.q1)} to {format_seconds(cell.time.q3)}",
                     cell.files_read,
                     spilled,
                     _usd(session.held_cost(cell)),
@@ -301,8 +281,6 @@ def _session_section(session: Session) -> list[str]:
     )
 
     rows = []
-    any_paired = False
-    any_unpaired = False
     intervals = 0
     for variant, base in context["variants"].items():
         if base not in context["variants"]:
@@ -316,19 +294,13 @@ def _session_section(session: Session) -> list[str]:
                 rows.append([query, f"{base} → {variant}", f"{ratio:.2f}", MISSING, "too few runs"])
                 continue
             intervals += 1
-            ratio, low, high, is_paired = _compare(before, after)
-            any_paired = any_paired or is_paired
-            any_unpaired = any_unpaired or not is_paired
+            rounds = sorted(before.times_by_round)
+            ratio, low, high = median_ratio_interval(
+                [before.times_by_round[r] for r in rounds], [after.times_by_round[r] for r in rounds], paired=True
+            )
             rows.append([query, f"{base} → {variant}", f"{ratio:.2f}", f"{low:.2f} to {high:.2f}", verdict(low, high)])
     if rows:
-        if any_paired and any_unpaired:
-            note = " (round-paired where rounds align; unpaired fallback otherwise)"
-        elif any_paired:
-            note = " (round-paired bootstrap)"
-        elif any_unpaired:
-            note = " (unpaired bootstrap)"
-        else:
-            note = ""
+        note = " (round-paired bootstrap)" if intervals else ""
         lines += [f"Time after ÷ time before, {context['measured_runs']} runs each{note}. Below 1 is faster.", ""]
         lines += _table(["Query", "Change", "Ratio", "95% bootstrap interval", "Finding"], rows)
         if intervals > 1:
@@ -343,14 +315,13 @@ def _session_section(session: Session) -> list[str]:
 
 def _build_section(raw: Path) -> list[str]:
     rows = []
-    for path in sorted(raw.glob("*.context.json")):
-        context = json.loads(path.read_text("utf-8"))
+    for path in context_paths(raw):
+        context = read_json(path)
         if context.get("kind") != "build":
             continue
-        stem = path.name.removesuffix(".context.json")
-        metrics_path = path.with_name(f"{stem}.metrics.csv")
-        metrics = {r["run_id"]: r for r in read_csv(metrics_path)} if metrics_path.exists() else {}
-        steps = read_csv(path.with_name(f"{stem}.runs.csv"))
+        metrics_file = metrics_path(path)
+        metrics = {r["run_id"]: r for r in read_csv(metrics_file)} if metrics_file.exists() else {}
+        steps = read_csv(runs_path(path))
         step_metrics = [metrics.get(s["run_id"]) for s in steps]
         units = [float(m["metered_units"]) for m in step_metrics if m and m["metered_units"]]
         price = context.get("unit_price_usd")
@@ -372,7 +343,7 @@ def _build_section(raw: Path) -> list[str]:
                 design,
                 f"{context['orders']:,}",
                 context["started_at"][:10],
-                _seconds(sum(float(s["client_ms"] or 0) for s in steps) / 1000),
+                format_seconds(sum(float(s["client_ms"] or 0) for s in steps) / 1000),
                 cost,
             ]
         )
@@ -416,7 +387,7 @@ def build_summary(raw: Path) -> str:
         "",
     ]
     tables = {
-        "Runtime (server-side median, seconds)": lambda s, c: _seconds(c.time.median) if c.time else c.problem,
+        "Runtime (server-side median, seconds)": lambda s, c: format_seconds(c.time.median) if c.time else c.problem,
         "Held cost per 1,000 queries (USD)": lambda s, c: _usd(s.held_cost(c)),
         "Metered cost per 1,000 queries (USD)": lambda s, c: _usd(s.metered_cost(c)),
     }

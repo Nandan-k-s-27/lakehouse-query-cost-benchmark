@@ -4,6 +4,7 @@ import argparse
 import copy
 import io
 import json
+import os
 import sys
 import tomllib
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ import pytest
 from harness import cli
 from harness.adapters.base import Adapter, Metrics
 from harness.config import load_config, public_context
-from harness.runner import CsvLog, Run, read_csv
+from harness.records import CsvLog, Run, read_csv
 from harness.sqlfiles import ROOT, Platform, Variant, load_platform, render
 
 VALID_SNOWFLAKE_TOML = (
@@ -22,6 +23,9 @@ VALID_SNOWFLAKE_TOML = (
 )
 
 
+VALID_DATABRICKS_TOML = (
+    '[databricks]\nwarehouse_id = "w"\ncatalog = "c"\nunits_per_hour = 4\nunit_price_usd = 0.2\nprice_source = "p"\n'
+)
 VALID_FABRIC_TOML = (
     '[fabric]\nserver = "s"\nwarehouse = "w"\nlakehouse = "l"\n'
     'workspace_id = "i"\nlakehouse_id = "j"\ncapacity = "F4"\n'
@@ -39,6 +43,7 @@ class _NoConnectAdapter:
     label = "Fake"
     setup_warning = None
     teardown_reminders = ()
+    longest_timeout_s = None
 
     def __enter__(self):
         raise AssertionError("adapter.connect() must not be called")
@@ -705,7 +710,7 @@ def test_a_failed_report_write_keeps_the_old_summary(monkeypatch, tmp_path):
         raise OSError("disk full")
 
     with monkeypatch.context() as patch:
-        patch.setattr(cli.os, "fsync", full_disk)
+        patch.setattr(os, "fsync", full_disk)
         with pytest.raises(OSError, match="disk full"):
             bench("report")
     assert (tmp_path / "summary.md").read_text("utf-8") == "old"
@@ -775,13 +780,12 @@ def test_generate_into_a_used_folder_is_one_line(monkeypatch, data):
 
 
 def test_databricks_timeout_limit_is_checked_before_connecting(monkeypatch, tmp_path):
-    from harness.adapters import databricks
+    from harness.adapters.databricks import DatabricksAdapter
 
-    limit = cli.LONGEST_TIMEOUT_SECONDS["databricks"]
-    assert getattr(databricks, "LONGEST_TIMEOUT_SECONDS", limit) == limit
-    monkeypatch.setattr(cli, "open_platform", lambda *_: pytest.fail("opened the platform"))
+    _write_config(monkeypatch, tmp_path, VALID_DATABRICKS_TOML)
+    monkeypatch.setattr(DatabricksAdapter, "connect", lambda _self: pytest.fail("connected"))
     with pytest.raises(SystemExit, match="at most 172800 seconds"):
-        bench("run", "databricks", "--yes", "--timeout", limit + 1)
+        bench("run", "databricks", "--yes", "--timeout", 172_801)
 
 
 def test_missing_expected_answers_are_one_line(monkeypatch, tmp_path):

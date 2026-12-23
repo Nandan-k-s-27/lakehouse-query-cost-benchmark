@@ -5,7 +5,7 @@ from __future__ import annotations
 import textwrap
 from pathlib import Path
 
-from harness.report import Session, _seconds
+from harness.report import Session, format_seconds
 from harness.sqlfiles import QUERY_IDS
 
 COLORS = ("#257de0", "#f47230")  # first two categorical slots of the validated palette
@@ -37,7 +37,7 @@ def draw(session: Session, path: Path) -> None:
     footer_lines = [line for part in footer_parts for line in textwrap.wrap(part, width=96)]
     footer_height = 0.22 * len(footer_lines)
 
-    plt.rcParams.update({"font.family": "sans-serif", "font.size": 10, "svg.hashsalt": session.name})
+    plt.rcParams.update({"font.family": "sans-serif", "font.size": 10})
     figure, axis = plt.subplots(figsize=(8, 0.62 * len(queries) + 2.1 + footer_height), facecolor=SURFACE)
     axis.set_facecolor(SURFACE)
     max_q3 = 0.0
@@ -59,7 +59,7 @@ def draw(session: Session, path: Path) -> None:
                 label=design if row == 0 else None,
             )
             axis.annotate(
-                _seconds(time.median),
+                format_seconds(time.median),
                 (time.q3, y),
                 xytext=(8, 0),
                 textcoords="offset points",
@@ -90,7 +90,7 @@ def draw(session: Session, path: Path) -> None:
         loc="left",
         color=MUTED,
         fontsize=9,
-        pad=24,
+        pad=34,
     )
     axis.legend(loc="lower left", bbox_to_anchor=(0, 1.01), ncol=2, frameon=False, labelcolor=INK)
     bottom = (0.04 + footer_height / figure.get_figheight()) if footer_lines else 0.04
