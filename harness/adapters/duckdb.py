@@ -39,7 +39,8 @@ class DuckDBAdapter(Adapter):
         self._ids = count(1)
 
     def close(self) -> None:
-        self._db.close()
+        if not self._abandoned:
+            self._db.close()
 
     @contextlib.contextmanager
     def _statement_timeout(self, timeout_s: int | None) -> Iterator[None]:
@@ -68,10 +69,16 @@ class DuckDBAdapter(Adapter):
             timer.join()
 
     def _run(self, sql: str, tag: str) -> tuple[list[str], list[tuple], str]:
-        # On an interrupt DuckDB stops the statement itself, before it raises.
-        cursor = self._db.execute(sql)
-        columns = [column[0] for column in cursor.description or []]
-        return columns, cursor.fetchall(), f"local-{next(self._ids)}"
+        columns, rows = self._query(sql)
+        return columns, rows, f"local-{next(self._ids)}"
+
+    def _query(self, sql: str) -> tuple[list[str], list[tuple]]:
+        def work() -> tuple[list[str], list[tuple]]:
+            cursor = self._db.execute(sql)
+            return [column[0] for column in cursor.description or []], cursor.fetchall()
+
+        # In the main thread DuckDB often drops the KeyboardInterrupt and finishes the query.
+        return self._interruptible(work, lambda: self._db.interrupt())
 
     def result_cache_is_off(self) -> bool:
         return True  # DuckDB has no result cache
@@ -106,5 +113,5 @@ class DuckDBAdapter(Adapter):
         first_word = stripped.split(None, 1)[0].upper() if stripped else ""
         # Never execute mutating DML during explain().
         prefix = "EXPLAIN" if first_word in {"MERGE", "INSERT", "UPDATE", "DELETE"} else "EXPLAIN ANALYZE"
-        rows = self._db.execute(f"{prefix} {sql}").fetchall()
+        rows = self._query(f"{prefix} {sql}")[1]
         return "\n".join(row[1] for row in rows), "txt"

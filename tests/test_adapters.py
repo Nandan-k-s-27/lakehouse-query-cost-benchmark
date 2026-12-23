@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import _thread
 import sys
 import threading
 import time
@@ -9,6 +10,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from harness.adapters import base
 from harness.adapters.base import Adapter, redact_secrets
 from harness.adapters.databricks import DatabricksAdapter
 from harness.adapters.duckdb import DuckDBAdapter
@@ -450,7 +452,7 @@ def test_duckdb_explain_uses_non_executing_explain_for_dml(duck):
     class SpyDB:
         def execute(self, sql):
             seen.append(sql)
-            return SimpleNamespace(fetchall=lambda: [("k", "plan text")])
+            return SimpleNamespace(description=None, fetchall=lambda: [("k", "plan text")])
 
     saved = duck._db
     duck._db = SpyDB()
@@ -698,8 +700,6 @@ def test_fabric_interrupt_cancels_and_waits_for_the_statement(monkeypatch, fabri
 
 def test_fabric_leaves_a_statement_that_will_not_stop(monkeypatch, fabric):
     """Closing a handle that another thread is still using can crash the driver."""
-    from harness.adapters import fabric as fabric_mod
-
     events, release = [], threading.Event()
 
     class Stuck(BlockingCursor):
@@ -710,7 +710,7 @@ def test_fabric_leaves_a_statement_that_will_not_stop(monkeypatch, fabric):
         def nextset(self):
             return False
 
-    monkeypatch.setattr(fabric_mod, "CANCEL_WAIT_SECONDS", 0.3)
+    monkeypatch.setattr(base, "CANCEL_WAIT_SECONDS", 0.3)
     fabric._db = SimpleNamespace(cursor=lambda: Stuck(events), close=lambda: events.append("db"))
     interrupt_when_waiting(monkeypatch, events)
     with pytest.raises(KeyboardInterrupt):
@@ -720,10 +720,24 @@ def test_fabric_leaves_a_statement_that_will_not_stop(monkeypatch, fabric):
     assert "cancel" in events and "close" not in events and "db" not in events
 
 
-def test_fabric_worker_adds_little_to_the_measured_time(fabric):
+def test_a_finished_statement_does_not_wait_for_the_next_check(fabric):
     attach(fabric, {"SELECT": (["a"], [(1,)])})
     times = sorted(fabric.execute("SELECT 1").client_ms for _ in range(50))
-    assert times[25] < 20
+    assert times[25] < base.JOIN_SECONDS * 1000 / 2  # waiting a whole step would take at least twice as long
+
+
+def test_an_interrupt_stops_a_duckdb_query_at_once(local):
+    """Repeated, because DuckDB on its own drops most interrupts and finishes the query."""
+    endless = "SELECT COUNT(*) FROM range(10000000) a, range(100000) b WHERE hash(a.range + b.range) % 7 = 1"
+    for _ in range(4):
+        started = time.monotonic()
+        timer = threading.Timer(0.3, _thread.interrupt_main)
+        timer.start()
+        with pytest.raises(KeyboardInterrupt):
+            local.execute(endless)
+        timer.join()
+        assert time.monotonic() - started < 15
+        assert local.execute("SELECT 1").rows == [(1,)]
 
 
 # --- Checks before billable work ------------------------------------------------------------------------

@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import re
 import struct
-import threading
 import time
-from collections.abc import Callable, Sequence
-from contextlib import suppress
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -18,8 +16,6 @@ DRIVER = "ODBC Driver 18 for SQL Server"
 ONELAKE = "https://onelake.dfs.fabric.microsoft.com"
 TOKEN_SCOPE = "https://database.windows.net/.default"
 TOKEN_REFRESH_MARGIN_SECONDS = 300
-JOIN_SECONDS = 0.1  # how long an interrupt may wait to be noticed; a finished statement returns at once
-CANCEL_WAIT_SECONDS = 15
 # "One Fabric Data Warehouse core is equivalent to 0.538 Fabric Capacity Units", from
 # https://learn.microsoft.com/en-us/fabric/enterprise/fabric-operations, read on 24 December 2026.
 # With query acceleration it is 3.446, for every query in the workspace, accelerated or not.
@@ -114,7 +110,6 @@ class FabricAdapter(Adapter):
         self._credential = None
         self._token_expires_on = 0
         self._files = ""
-        self._abandoned = False  # a statement did not stop, and its thread still uses the connection
 
     def _open_connection(self, token_str: str) -> object:
         import pyodbc
@@ -159,39 +154,6 @@ class FabricAdapter(Adapter):
         server = self.config.get("server", "")
         return server, server.split(".")[0], self.config.get("workspace_id"), self.config.get("lakehouse_id")
 
-    def _in_thread[T](self, cursor: object, work: Callable[[], T]) -> T:
-        """Run a blocking ODBC call so that an interrupt can stop it.
-
-        Python handles a signal only between two instructions of the main thread, and an ODBC call is one
-        instruction. So the call runs in a thread while the main thread waits in short steps.
-        """
-        results: list[T] = []
-        errors: list[BaseException] = []
-
-        def run() -> None:
-            try:
-                results.append(work())
-            except BaseException as error:
-                errors.append(error)
-
-        thread = threading.Thread(target=run, daemon=True)
-        thread.start()
-        try:
-            while thread.is_alive():
-                thread.join(JOIN_SECONDS)
-        except BaseException:
-            self._abandoned = True  # until the thread has ended, whatever interrupts the wait
-            deadline = time.monotonic() + CANCEL_WAIT_SECONDS
-            while thread.is_alive() and time.monotonic() < deadline:
-                with suppress(Exception):
-                    cursor.cancel()  # repeated, because it does nothing before the statement has reached the driver
-                thread.join(min(1.0, CANCEL_WAIT_SECONDS))
-            self._abandoned = thread.is_alive()
-            raise
-        if errors:
-            raise errors[0]
-        return results[0]
-
     def _query(self, sql: str, params: Sequence = ()) -> tuple[list[str], list[tuple]]:
         self._ensure_token()
         return self._query_on(self._db, sql, params)
@@ -214,7 +176,7 @@ class FabricAdapter(Adapter):
                     return columns, rows
 
         try:
-            return self._in_thread(cursor, work)
+            return self._interruptible(work, lambda: cursor.cancel())
         except Exception as error:
             redacted = self.redact(str(error))
             if redacted != str(error):

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,6 +48,8 @@ _SECRET_PATTERNS = (
     (re.compile(r"(?<![\w.+%-])[\w.+%-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"), "[REDACTED]"),
     (re.compile(r"(?i)(?<![0-9a-z])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![0-9a-z])"), "[REDACTED]"),
 )
+JOIN_SECONDS = 0.1  # how long an interrupt may wait to be noticed; a finished statement returns at once
+CANCEL_WAIT_SECONDS = 15
 _SHORTEST_PRIVATE_VALUE = 6  # masking a shorter one, such as "wh", would damage ordinary words
 _TRANSIENT_MARKERS = (
     "429",
@@ -148,6 +151,7 @@ class Adapter(ABC):
     def __init__(self, config: dict) -> None:
         self.config = config
         self._timeout_s: int | None = None
+        self._abandoned = False  # a statement did not stop, and its thread still uses the connection
 
     def __enter__(self) -> Adapter:
         self.connect()
@@ -213,6 +217,39 @@ class Adapter(ABC):
             if len(value) >= _SHORTEST_PRIVATE_VALUE:
                 text = re.sub(rf"(?<!\w){re.escape(value)}(?!\w)", "[REDACTED]", text, flags=re.IGNORECASE)
         return redact_secrets(text)
+
+    def _interruptible[T](self, work: Callable[[], T], cancel: Callable[[], object]) -> T:
+        """Run a blocking driver call so that an interrupt can stop it.
+
+        Python handles a signal only between two instructions of the main thread, and a driver call is one
+        instruction. So the call runs in a thread while the main thread waits in short steps.
+        """
+        results: list[T] = []
+        errors: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                results.append(work())
+            except BaseException as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        try:
+            while thread.is_alive():
+                thread.join(JOIN_SECONDS)
+        except BaseException:
+            self._abandoned = True  # until the thread has ended, whatever interrupts the wait
+            deadline = time.monotonic() + CANCEL_WAIT_SECONDS
+            while thread.is_alive() and time.monotonic() < deadline:
+                with suppress(Exception):
+                    cancel()  # repeated, because it does nothing before the statement has reached the driver
+                thread.join(min(1.0, CANCEL_WAIT_SECONDS))
+            self._abandoned = thread.is_alive()
+            raise
+        if errors:
+            raise errors[0]
+        return results[0]
 
     @contextmanager
     def _statement_timeout(self, timeout_s: int | None) -> Iterator[None]:
