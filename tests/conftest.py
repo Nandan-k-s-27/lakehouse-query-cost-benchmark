@@ -12,6 +12,12 @@ from harness.sqlfiles import ROOT, load_platform, query_sql, render
 ORDERS = 100_000
 
 
+@pytest.fixture(autouse=True)
+def outside_ci(monkeypatch):
+    """The harness refuses cloud work when CI is set, and these tests use fake clouds. Guard tests set it themselves."""
+    monkeypatch.delenv("CI", raising=False)
+
+
 @pytest.fixture(scope="session")
 def data(tmp_path_factory) -> Path:
     folder = tmp_path_factory.mktemp("data") / "parquet"
