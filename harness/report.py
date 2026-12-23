@@ -82,6 +82,8 @@ def _cell(runs: list[dict], metrics: dict[str, dict], expected_runs: int) -> Cel
     measured = [run for run in runs if run["phase"] == "measured"]
     if any(run["answer"] == "error" for run in measured):
         return Cell(problem="failed")
+    if any(run["answer"] != "ok" for run in measured):  # such as a row cut short by a crash
+        return Cell(problem="damaged row")
     if len(measured) != expected_runs:
         return Cell(problem="incomplete")
     rounds = [int(run["round"]) for run in measured]
@@ -167,22 +169,29 @@ def _is_headline_complete(session: Session) -> bool:
     return any(session.cell(d, q).time is not None for d in designs for q in QUERY_IDS)
 
 
+def _is_fully_published(session: Session) -> bool:
+    designs = (session.context["baseline"], session.context["tuned"])
+    return all(session.cell(d, q).time is not None for d in designs for q in QUERY_IDS)
+
+
 def headline(sessions: list[Session]) -> dict[str, Session]:
-    """The newest complete full-size session with both designs and at least seven runs, for each cloud platform."""
+    """For each cloud platform, the newest full-size session with both designs, at least seven runs and every cell
+    published. Without one, the newest complete session is shown with its problems.
+    """
     chosen = {}
-    for session in sorted(sessions, key=lambda s: s.context["started_at"]):
-        if _is_headline_candidate(session) and _is_headline_complete(session):
-            chosen[session.platform] = session
+    candidates = sorted(filter(_is_headline_candidate, sessions), key=lambda s: s.context["started_at"])
+    for good_enough in (_is_headline_complete, _is_fully_published):  # the stricter rule wins
+        chosen |= {s.platform: s for s in candidates if good_enough(s)}
     return chosen
 
 
 def _skipped_headline_sessions(sessions: list[Session], chosen: dict[str, Session]) -> list[Session]:
-    """Newer 100M candidate sessions ignored by `headline()` because they are incomplete or uncollected."""
+    """Newer 100M candidate sessions passed over by `headline()` because a cell of theirs is not published."""
     skipped = []
     for session in sorted(sessions, key=lambda s: s.context["started_at"]):
-        if not _is_headline_candidate(session) or _is_headline_complete(session):
-            continue
         selected = chosen.get(session.platform)
+        if not _is_headline_candidate(session) or session is selected:
+            continue
         if selected is None or session.context["started_at"] >= selected.context["started_at"]:
             skipped.append(session)
     return skipped
@@ -227,6 +236,8 @@ def _context_line(context: dict) -> str:
         "note",
     )
     parts = [f"{key.replace('_', ' ')}: {context[key]}" for key in keys if context.get(key) not in (None, "")]
+    if resumes := len(context.get("resumes", ())):
+        parts.append(f"resumed {resumes} time{'s' if resumes > 1 else ''}")
     return f"{context['started_at'][:10]}; {context['orders']:,} orders; " + "; ".join(parts)
 
 
@@ -292,6 +303,7 @@ def _session_section(session: Session) -> list[str]:
     rows = []
     any_paired = False
     any_unpaired = False
+    intervals = 0
     for variant, base in context["variants"].items():
         if base not in context["variants"]:
             continue
@@ -299,6 +311,11 @@ def _session_section(session: Session) -> list[str]:
             before, after = session.cell(base, query), session.cell(variant, query)
             if before.time is None or after.time is None:
                 continue
+            if min(before.time.n, after.time.n) < MEASURED_RUNS:  # an interval from so few runs means nothing
+                ratio = after.time.median / before.time.median
+                rows.append([query, f"{base} → {variant}", f"{ratio:.2f}", MISSING, "too few runs"])
+                continue
+            intervals += 1
             ratio, low, high, is_paired = _compare(before, after)
             any_paired = any_paired or is_paired
             any_unpaired = any_unpaired or not is_paired
@@ -308,14 +325,16 @@ def _session_section(session: Session) -> list[str]:
             note = " (round-paired where rounds align; unpaired fallback otherwise)"
         elif any_paired:
             note = " (round-paired bootstrap)"
-        else:
+        elif any_unpaired:
             note = " (unpaired bootstrap)"
+        else:
+            note = ""
         lines += [f"Time after ÷ time before, {context['measured_runs']} runs each{note}. Below 1 is faster.", ""]
         lines += _table(["Query", "Change", "Ratio", "95% bootstrap interval", "Finding"], rows)
-        if len(rows) > 1:
-            fwer = (1 - 0.95 ** len(rows)) * 100
+        if intervals > 1:
+            fwer = (1 - 0.95**intervals) * 100
             lines += [
-                f"Note: 95% intervals are unadjusted across {len(rows)} comparisons "
+                f"Note: 95% intervals are unadjusted across {intervals} comparisons "
                 f"({fwer:.1f}% family-wise false-positive rate under a global null).",
                 "",
             ]
@@ -336,16 +355,15 @@ def _build_section(raw: Path) -> list[str]:
         units = [float(m["metered_units"]) for m in step_metrics if m and m["metered_units"]]
         price = context.get("unit_price_usd")
         design = ", ".join(context["variants"]) or MISSING
-        if not steps:
-            cost = MISSING
-        elif any(s.get("answer") != "ok" for s in steps):
+        # Files from before `status` was recorded hold finished builds only.
+        if context.get("status", "ok") != "ok" or any(s.get("answer") != "ok" for s in steps):
             cost = "failed"
-        elif price is None:
+        elif not steps or price is None:
             cost = MISSING
         elif len(units) == len(steps):
             cost = _usd(sum(units) * price)
         elif units:
-            cost = f"partial ({len(units)}/{len(steps)})"
+            cost = f"{_usd(sum(units) * price)} ({len(units)} of {len(steps)} metered)"
         else:
             cost = "not collected"
         rows.append(

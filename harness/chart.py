@@ -12,6 +12,10 @@ COLORS = ("#257de0", "#f47230")  # first two categorical slots of the validated 
 INK, MUTED, GRID, SURFACE = "#191919", "#666666", "#e7e7e7", "#ffffff"
 
 
+class NothingToPlot(ValueError):
+    """No query has a published time for both designs."""
+
+
 def draw(session: Session, path: Path) -> None:
     import matplotlib
 
@@ -22,7 +26,7 @@ def draw(session: Session, path: Path) -> None:
     designs = (context["baseline"], context["tuned"])
     queries = [q for q in QUERY_IDS if all(session.cell(d, q).time for d in designs)]
     if not queries:
-        raise ValueError(f"{session.name}: no plottable queries in session")
+        raise NothingToPlot(f"{session.name}: no plottable queries in session")
     omitted = [q for q in QUERY_IDS if q not in queries]
 
     footer_parts = []

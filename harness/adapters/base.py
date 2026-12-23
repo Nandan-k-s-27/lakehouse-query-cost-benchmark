@@ -99,6 +99,8 @@ class Adapter(ABC):
 
     metered_unit: str | None = None
     metrics_lag = "none"
+    setup_warning: str | None = None
+    teardown_reminders: tuple[str, ...] = ()
 
     def __init__(self, config: dict) -> None:
         self.config = config
@@ -155,6 +157,12 @@ class Adapter(ABC):
             self._timeout_s = previous
         return Result(columns, rows, statement_id, (time.perf_counter() - started) * 1000)
 
-    def cancel(self, statement_id: str | None = None) -> None:
-        """Best-effort cancellation of an active statement. Must not raise."""
+    def preflight(self, variants: Sequence = ()) -> None:
+        """Raise RuntimeError when the platform is not in the state that billable work assumes."""
         return None
+
+    def verify_benchmark_owned(self) -> None:
+        raise RuntimeError("cannot confirm that the benchmark created these objects; refusing full teardown")
+
+    def redact(self, text: str) -> str:
+        return redact_secrets(text)

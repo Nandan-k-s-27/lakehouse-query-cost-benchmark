@@ -14,10 +14,12 @@ from harness.sqlfiles import (
     ROOT,
     escape_sql_literal,
     load_platform,
+    queries_hash,
     query_sql,
     render,
     scale_name,
     split_statements,
+    template_statements,
     validate_identifier,
 )
 
@@ -147,3 +149,27 @@ def test_platform_files_are_complete(platform):
     for query in (*QUERY_IDS, "M1.verify"):
         assert query_sql(platform, query, "s")
     assert render(ROOT / "queries" / platform / "M1.setup.sql", schema="s")
+
+
+@pytest.mark.parametrize(
+    "script", sorted((ROOT / "platforms").glob("*/*.sql")), ids=lambda p: f"{p.parent.name}-{p.stem}"
+)
+def test_template_statements_match_the_rendered_ones(script):
+    names = ("schema", "baseline", "database", "warehouse", "catalog", "scale", "files", "credit_quota", "lakehouse")
+    values = {name: "Private1" for name in names} | {"scale": "1m"}
+    rendered, templates = render(script, **values), template_statements(script)
+    assert len(rendered) == len(templates) and "Private1" not in " ".join(templates)
+    for name, value in values.items():
+        templates = [statement.replace(f"${{{name}}}", value) for statement in templates]
+    assert templates == rendered
+
+
+def test_queries_hash_follows_the_texts_that_run():
+    config = {"catalog": "c"}
+    variants = load_platform("databricks", 1_000_000, config).variants
+    other_scale = load_platform("databricks", 100_000_000, {"catalog": "d"}).variants
+    base = queries_hash("databricks", [variants["baseline"]], ["J1", "M1"])
+    assert base == queries_hash("databricks", [other_scale["baseline"]], ["J1", "M1"])
+    assert base != queries_hash("databricks", [variants["baseline"]], ["J1"])
+    hinted = [queries_hash("databricks", [variants[name]], ["J1"]) for name in ("broadcast_join", "shuffle_join")]
+    assert hinted[0] != hinted[1]

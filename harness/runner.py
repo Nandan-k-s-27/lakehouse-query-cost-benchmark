@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import math
 import os
 import random
+import re
 import signal
 import tempfile
 import threading
@@ -16,12 +18,15 @@ from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime
 from pathlib import Path
 
-from harness.adapters.base import Adapter, Metrics, redact_secrets
+from harness.adapters.base import Adapter, Metrics
 from harness.answers import ExpectedAnswers
-from harness.sqlfiles import QUERY_IDS, ROOT, Platform, Variant, query_sql, render
+from harness.config import PUBLIC_KEYS
+from harness.sqlfiles import QUERY_IDS, ROOT, Platform, Variant, queries_hash, query_sql, render
 
 MEASURED_RUNS = 7
 MAX_CONSECUTIVE_FAILURES = 3
+
+type Step = tuple[str, int, str, str]  # phase, round, variant, query
 
 
 @dataclass(frozen=True)
@@ -60,9 +65,7 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
-def schedule(
-    variants: Iterable[Variant], measured: int, seed: int, only: Iterable[str] = QUERY_IDS
-) -> list[tuple[str, int, str, str]]:
+def schedule(variants: Iterable[Variant], measured: int, seed: int, only: Iterable[str] = QUERY_IDS) -> list[Step]:
     """(phase, round, variant, query): one warm-up round, then `measured` rounds, each in its own random order.
 
     Before and after run in the same rounds, so slow drift in the service affects both equally.
@@ -174,6 +177,250 @@ def timed_run(
     return result.statement_id, result.client_ms, 0, answers.check("M1", check.columns, check.rows)
 
 
+class ResumeError(ValueError):
+    """The stored session cannot be continued as asked. The message is written for the user."""
+
+
+@dataclass(frozen=True)
+class StoredSession:
+    """What the files of an unfinished session say."""
+
+    path: Path
+    context: dict
+    runs: list[dict[str, str]]
+    metrics: list[dict[str, str]]
+
+
+def _read_log_to_extend(path: Path, row_type: type, session: str) -> list[dict[str, str]]:
+    """Refuse a log that a crash or an edit has damaged, because new rows would hide the damage."""
+    text = path.read_text("utf-8", newline="")
+    if not text.endswith("\n"):
+        raise ResumeError(f"{path.name} has no final newline, so its last row may be cut short")
+    names = [f.name for f in fields(row_type)]
+    header, *rows = csv.reader(io.StringIO(text, newline=""))
+    if header != names or any(len(row) != len(names) for row in rows):
+        raise ResumeError(f"{path.name} has a row with the wrong number of columns")
+    ids = [row[0] for row in rows]
+    foreign = [i for i in ids if not re.fullmatch(rf"{re.escape(session)}(-r\d+)?-\d{{4,}}", i)]
+    if foreign:
+        raise ResumeError(f"{path.name} holds run {foreign[0]!r}, which is not from this session")
+    if len(set(ids)) != len(ids):
+        raise ResumeError(f"{path.name} holds the same run_id twice")
+    return [dict(zip(names, row, strict=True)) for row in rows]
+
+
+def load_resume(path: Path) -> StoredSession:
+    """Read an unfinished session. Needs no connection, so a mistake costs nothing."""
+    if not path.is_file():
+        raise ResumeError(f"{path} is not a file")
+    try:
+        context = json.loads(path.read_text("utf-8"))
+    except ValueError:
+        context = None
+    if not isinstance(context, dict) or "session" not in context:
+        raise ResumeError(f"{path} is not a session's context.json")
+    session = context["session"]
+    if path.name != f"{session}.context.json":  # the name also decides where the other files are written
+        raise ResumeError(f"{path.name} names another session inside: {session!r}")
+    if context.get("kind") == "build":
+        raise ResumeError(f"{session} is a build, which cannot be resumed; run `bench load` again")
+    runs_path, metrics_path = (path.with_name(f"{session}.{kind}.csv") for kind in ("runs", "metrics"))
+    if not runs_path.exists():
+        raise ResumeError(f"{runs_path.name} is missing")
+    return StoredSession(
+        path,
+        context,
+        _read_log_to_extend(runs_path, Run, session),
+        _read_log_to_extend(metrics_path, Metric, session) if metrics_path.exists() else [],
+    )
+
+
+def _require_recorded(stored: dict, keys: Iterable[str]) -> None:
+    missing = [key for key in keys if key not in stored]
+    if missing:
+        raise ResumeError(f"the session does not record {', '.join(missing)}, so nobody can tell if it is the same now")
+
+
+def settle(stored: dict | None, key: str, given, default):
+    """An option's value: a resumed session keeps its own, and an option that is given must be equal to it."""
+    if stored is None:
+        return default if given is None else given
+    _require_recorded(stored, [key])
+    if given is not None and given != stored[key]:
+        raise ResumeError(f"the session was started with {key} {stored[key]}, not {given}")
+    return stored[key]
+
+
+def check_same(stored: dict, current: dict) -> None:
+    """Runs belong to one session only when everything that can change a time or a cost is the same."""
+    current = json.loads(json.dumps(current))
+    _require_recorded(stored, current)
+    changed = [
+        f"{key} was {stored[key]!r} and is now {value!r}" for key, value in current.items() if stored[key] != value
+    ]
+    if changed:
+        raise ResumeError("the session cannot be resumed: " + "; ".join(changed))
+
+
+def session_settings(
+    platform: Platform,
+    variants: list[Variant],
+    orders: int,
+    measured: int,
+    seed: int,
+    only: Iterable[str],
+    timeout_s: int | None,
+) -> dict:
+    """The part of a session's context that is known before connecting."""
+    wanted = set(only)
+    queries = [q for q in QUERY_IDS if q in wanted]
+    return {
+        "platform": platform.name,
+        "orders": orders,
+        "measured_runs": measured,
+        "order_seed": seed,
+        "baseline": platform.baseline,
+        "tuned": platform.tuned,
+        "variants": {v.name: v.compare_to for v in variants},
+        "queries": queries,
+        "queries_sha256": queries_hash(platform.name, variants, queries),
+        "timeout_s": timeout_s,
+    }
+
+
+def remaining_steps(plan: list[Step], runs: list[dict[str, str]]) -> list[Step]:
+    """The runs without a row, after a new warm-up of every cell that still has measured runs to do.
+
+    A failed run has a row and is never repeated: trying again until it works would hide timeouts.
+    """
+    done = {(r["phase"], r["round"], r["variant"], r["query_id"]) for r in runs}
+    known = {(phase, str(number), variant, query) for phase, number, variant, query in plan}
+    if done - known:
+        raise ResumeError(f"the log holds a run that is not in the plan: {' '.join(min(done - known))}")
+    pending = [step for step in plan if (step[0], str(step[1]), *step[2:]) not in done]
+    cold = {step[2:] for step in pending if step[0] == "measured"}
+    warmups = [step for step in plan if step[0] == "warmup" and (step in pending or step[2:] in cold)]
+    return warmups + [step for step in pending if step[0] == "measured"]
+
+
+def _local_metric(run_id: str, client_ms: float) -> Metric:
+    """DuckDB runs in this process, so client time is engine time."""
+    return Metric(run_id, round(client_ms, 3), None, False, None, None, None, None, None)
+
+
+def _metrics_to_backfill(stored: StoredSession) -> list[Metric]:
+    """DuckDB writes a run row and then a metric row; an interrupt in between leaves only the first."""
+    if stored.context["platform"] != "duckdb":
+        return []
+    present = {row["run_id"] for row in stored.metrics}
+    return [
+        _local_metric(row["run_id"], float(row["client_ms"]))
+        for row in stored.runs
+        if row["client_ms"] and row["run_id"] not in present
+    ]
+
+
+def steps_to_resume(stored: StoredSession, settings: dict, config_context: dict, plan: list[Step]) -> list[Step]:
+    """Check everything that needs no connection, and return what is left to run."""
+    public = [key for key in PUBLIC_KEYS if key in config_context or key in stored.context]
+    check_same(stored.context, settings | {key: config_context.get(key) for key in public})
+    steps = remaining_steps(plan, stored.runs)
+    if not steps and not _metrics_to_backfill(stored):
+        raise ResumeError(f"nothing is pending in {stored.context['session']}")
+    return steps
+
+
+def _announce_resume(stored: StoredSession, steps: list[Step]) -> None:
+    warmed = {(r["variant"], r["query_id"]) for r in stored.runs if r["phase"] == "warmup"}
+    extra = sum(phase == "warmup" and (variant, query) in warmed for phase, _, variant, query in steps)
+    print(f"resuming {stored.context['session']}: {len(steps)} runs, {extra} of them extra warm-ups", flush=True)
+    failed = {
+        f"{r['variant']} {r['query_id']} ({r['answer']})"
+        for r in stored.runs
+        if r["answer"] == "wrong" or (r["phase"] == "measured" and r["answer"] != "ok")
+    }
+    if failed:
+        print(f"these cells stay failed, because no run is repeated: {', '.join(sorted(failed))}", flush=True)
+
+
+def _resumed_context(stored: StoredSession, steps: list[Step], note: str | None) -> tuple[dict, str, int]:
+    """The context to write, the prefix of the new run ids and the first new number."""
+    context = stored.context | {"status": "running"}
+    if note:
+        context["note"] = f"{context['note']}; {note}" if context.get("note") else note
+    resumes = context.get("resumes", [])
+    prefix = f"{context['session']}-r{len(resumes) + 1}"
+    number = 1 + max((int(r["run_id"].rpartition("-")[2]) for r in stored.runs), default=0)
+    if steps:
+        warmups = sum(step[0] == "warmup" for step in steps)
+        entry = {"resumed_at": utc_now(), "first_run_id": f"{prefix}-{number:04d}", "warmups": warmups}
+        context["resumes"] = [*resumes, entry]
+    return context, prefix, number
+
+
+class _Interrupts:
+    """Turns SIGINT and SIGTERM into KeyboardInterrupt, and remembers it in case a driver replaces the exception."""
+
+    def __init__(self) -> None:
+        self.received = False
+        self._previous: dict[int, object] = {}
+
+    def _on_signal(self, signum: int, _frame: object) -> None:
+        self.received = True
+        raise KeyboardInterrupt(f"interrupted by signal {signum}")
+
+    def __enter__(self) -> _Interrupts:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                self._previous[sig] = signal.signal(sig, self._on_signal)
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        for sig, handler in self._previous.items():
+            signal.signal(sig, handler)
+
+
+def _measure(
+    adapter: Adapter,
+    platform: str,
+    variant: Variant,
+    step: Step,
+    run_id: str,
+    answers: ExpectedAnswers,
+    timeout_s: int | None,
+    interrupts: _Interrupts,
+) -> Run:
+    """Do one run. A failure becomes a row; only an interrupt or a missing expected answer goes further."""
+    phase, round_number, _, query_id = step
+    began = utc_now()
+    captured: dict = {}
+    try:
+        wrong = timed_run(
+            adapter, platform, variant, query_id, run_id, answers, timeout_s=timeout_s, captured=captured
+        )[3]
+        answer, detail = ("wrong", wrong) if wrong else ("ok", "")
+    except Exception as error:
+        if interrupts.received:
+            raise KeyboardInterrupt("interrupted by a signal") from error
+        if isinstance(error, FileNotFoundError):
+            raise
+        answer, detail = "error", adapter.redact(" ".join(str(error).split()))[:300]
+    client_ms = captured.get("client_ms")
+    return Run(
+        run_id,
+        variant.name,
+        query_id,
+        phase,
+        round_number,
+        began,
+        captured.get("statement_id", ""),
+        None if client_ms is None else round(client_ms, 3),
+        captured.get("row_count"),
+        answer,
+        detail,
+    )
+
+
 def run_session(
     adapter: Adapter,
     platform: Platform,
@@ -189,160 +436,88 @@ def run_session(
     timeout_s: int | None = None,
     resume_from: Path | None = None,
 ) -> Path:
-    """Measure, and return the path of the session's context file."""
+    """Measure, and return the path of the session's context file.
+
+    A resumed session writes next to `resume_from` and must be asked for exactly what it was started with.
+    """
     if platform.name != "duckdb" and os.environ.get("CI"):
         raise RuntimeError("cloud benchmarks never run in CI")
     if not adapter.result_cache_is_off():
         raise RuntimeError("the platform reports that its result cache is on; the timings would be meaningless")
 
-    completed: set[tuple[int, str, str]] = set()
-    next_number = 1
-    if resume_from is not None:
-        ctx_data = json.loads(resume_from.read_text("utf-8"))
-        if ctx_data["platform"] != platform.name:
-            raise ValueError(f"cannot resume {ctx_data['platform']} session on {platform.name}")
-        if ctx_data["orders"] != orders:
-            raise ValueError(f"cannot resume {ctx_data['orders']:,}-order session with {orders:,} orders")
-        if ctx_data["measured_runs"] != measured:
-            raise ValueError(f"cannot resume {ctx_data['measured_runs']}-run session with {measured} runs")
-        if set(ctx_data["variants"]) != {v.name for v in variants}:
-            raise ValueError("cannot resume session with different variants")
-        session = ctx_data["session"]
-        seed = ctx_data["order_seed"]
-        out = resume_from.parent
-        context_path = resume_from
-        runs_path = out / f"{session}.runs.csv"
-        if runs_path.exists():
-            existing = read_csv(runs_path)
-            completed = {(int(r["round"]), r["variant"], r["query_id"]) for r in existing}
-            next_number = len(existing) + 1
-        ctx_data["status"] = "running"
+    stored = load_resume(resume_from) if resume_from is not None else None
+    started = datetime.now(UTC)
+    seed = settle(stored.context if stored else None, "order_seed", seed, started.microsecond)
+    plan = schedule(variants, measured, seed, only)
+    settings = session_settings(platform, variants, orders, measured, seed, only, timeout_s)
+    if stored:
+        steps = steps_to_resume(stored, settings, context, plan)
+        check_same(stored.context, adapter.context())
+        _announce_resume(stored, steps)
+        ctx_data, id_prefix, number = _resumed_context(stored, steps, context.get("note"))
+        session, out = ctx_data["session"], stored.path.parent
+        backfill = _metrics_to_backfill(stored)
+        finished = {
+            (r["phase"], int(r["round"]), r["variant"], r["query_id"]) for r in stored.runs if r["answer"] == "ok"
+        }
     else:
-        started = datetime.now(UTC)
-        session = f"{platform.name}-{started:%Y%m%dT%H%M%SZ}"
-        seed = started.microsecond if seed is None else seed
-        out.mkdir(parents=True, exist_ok=True)
-        context_path = out / f"{session}.context.json"
-        runs_path = out / f"{session}.runs.csv"
+        steps, number, backfill, finished = plan, 1, [], set()
+        session = id_prefix = f"{platform.name}-{started:%Y%m%dT%H%M%SZ}"
         ctx_data = {
             "session": session,
             "platform": platform.name,
             "started_at": started.isoformat(timespec="seconds"),
-            "orders": orders,
-            "measured_runs": measured,
-            "order_seed": seed,
-            "baseline": platform.baseline,
-            "tuned": platform.tuned,
-            "variants": {v.name: v.compare_to for v in variants},
-            "queries": [q for q in QUERY_IDS if q in set(only)],
+            **settings,
             "status": "running",
             **adapter.context(),
             **context,
         }
+        out.mkdir(parents=True, exist_ok=True)
 
-    plan = schedule(variants, measured, seed, only)
+    context_path, runs_path, metrics_path = (
+        out / f"{session}.{suffix}" for suffix in ("context.json", "runs.csv", "metrics.csv")
+    )
     by_name = {v.name: v for v in variants}
-    mode = "a" if resume_from is not None and runs_path.exists() else "x"
-    active_statement_id: list[str | None] = [None]
-    previous_handlers: dict[int, object] = {}
-
-    def _cancel_active() -> None:
-        sid = active_statement_id[0]
-        active_statement_id[0] = None
-        if sid is not None and hasattr(adapter, "cancel"):
-            with suppress(Exception):
-                adapter.cancel(sid)
-
-    def _on_signal(signum: int, _frame: object) -> None:
-        _cancel_active()
-        raise KeyboardInterrupt(f"interrupted by signal {signum}")
-
-    if threading.current_thread() is threading.main_thread():
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            previous_handlers[sig] = signal.getsignal(sig)
-            signal.signal(sig, _on_signal)
-
-    status = "failed"
-    failures = 0
+    status, failures = "failed", 0
+    log_is_ours = False
     try:
-        with ExitStack() as stack:
-            log = stack.enter_context(CsvLog(runs_path, Run, mode=mode))
-            metrics_path = out / f"{session}.metrics.csv"
-            metrics_mode = "a" if resume_from is not None and metrics_path.exists() else "x"
-            local = (
-                stack.enter_context(CsvLog(metrics_path, Metric, mode=metrics_mode))
-                if platform.name == "duckdb"
-                else None
-            )
+        with _Interrupts() as interrupts, ExitStack() as stack:
+            log = stack.enter_context(CsvLog(runs_path, Run, mode="a" if stored else "x"))
+            log_is_ours = True  # until here the context file may belong to another process
             _write_json_atomic(context_path, ctx_data)
-            number = next_number - 1
-            for phase, round_number, variant_name, query_id in plan:
-                if (round_number, variant_name, query_id) in completed:
-                    continue
-                number += 1
-                run_id = f"{session}-{number:04d}"
-                active_statement_id[0] = run_id
-                began = utc_now()
-                captured: dict = {}
-                statement_id, client_ms, row_count, detail = "", None, None, ""
-                try:
-                    statement_id, client_ms, row_count, wrong = timed_run(
-                        adapter,
-                        platform.name,
-                        by_name[variant_name],
-                        query_id,
-                        run_id,
-                        answers,
-                        timeout_s=timeout_s,
-                        captured=captured,
-                    )
-                    answer, detail = ("wrong", wrong) if wrong else ("ok", "")
-                    failures = 0
-                except FileNotFoundError:
-                    raise
-                except KeyboardInterrupt:
-                    _cancel_active()
-                    raise
-                except Exception as error:
-                    statement_id = captured.get("statement_id", "")
-                    client_ms = captured.get("client_ms")
-                    row_count = captured.get("row_count")
-                    answer, detail = "error", redact_secrets(" ".join(str(error).split()))[:300]
-                    failures += 1
-                finally:
-                    active_statement_id[0] = None
-                log.write(
-                    Run(
-                        run_id,
-                        variant_name,
-                        query_id,
-                        phase,
-                        round_number,
-                        began,
-                        statement_id,
-                        None if client_ms is None else round(client_ms, 3),
-                        row_count,
-                        answer,
-                        detail,
-                    )
+            local = None
+            if platform.name == "duckdb":
+                local = stack.enter_context(
+                    CsvLog(metrics_path, Metric, mode="a" if stored and metrics_path.exists() else "x")
                 )
-                if local and client_ms is not None:  # in-process, so client time is engine time
-                    local.write(Metric(run_id, round(client_ms, 3), None, False, None, None, None, None, None))
-                shown = "failed" if client_ms is None else f"{client_ms / 1000:8.2f} s"
+                for metric in backfill:
+                    local.write(metric)
+            for position, step in enumerate(steps, start=1):
+                if interrupts.received:  # a driver swallowed the interrupt completely
+                    raise KeyboardInterrupt("interrupted by a signal")
+                run_id = f"{id_prefix}-{number:04d}"
+                number += 1
+                run = _measure(adapter, platform.name, by_name[step[2]], step, run_id, answers, timeout_s, interrupts)
+                log.write(run)
+                if local and run.client_ms is not None:
+                    local.write(_local_metric(run_id, run.client_ms))
+                shown = "failed" if run.client_ms is None else f"{run.client_ms / 1000:8.2f} s"
                 print(
-                    f"[{number:>3}/{len(plan)}] {phase:<8} {variant_name:<12} {query_id} {shown} {answer} {detail}",
+                    f"[{position:>3}/{len(steps)}] {run.phase:<8} {run.variant:<12} {run.query_id} {shown} "
+                    f"{run.answer} {run.detail}",
                     flush=True,
                 )
+                failures = failures + 1 if run.answer == "error" else 0
                 if failures >= MAX_CONSECUTIVE_FAILURES:
-                    raise RuntimeError(f"stopped after {failures} failures in a row; the last was: {detail}")
-        status = "ok"
+                    raise RuntimeError(f"stopped after {failures} failures in a row; the last was: {run.detail}")
+                if run.answer == "ok":
+                    finished.add(step)
+        status = "ok" if finished >= set(plan) else "incomplete"
     except KeyboardInterrupt:
         status = "interrupted"
         raise
     finally:
-        for sig, handler in previous_handlers.items():
-            signal.signal(sig, handler)
-        if context_path.exists():
+        if log_is_ours:
             ctx_data["status"] = status
             ctx_data["completed_at"] = utc_now()
             _write_json_atomic(context_path, ctx_data)
@@ -401,8 +576,8 @@ def _merge_metric(new_row: Metric, old_row: dict[str, str] | None) -> Metric:
 def collect(adapter: Adapter, context_path: Path) -> tuple[int, int, int]:
     """Write the metrics file from the platform's history. Returns statements, found timings, found costs.
 
-    History lags behind the run, so this may be repeated: it refuses to replace a file with less data
-    and merges per `run_id` so existing fields are preserved when history omits them.
+    History lags behind the run and later expires, so this may be repeated: values are merged per `run_id`, and
+    what the file already holds is kept when history omits it.
     """
     context = json.loads(context_path.read_text("utf-8"))
     stem = context_path.name.removesuffix(".context.json")
@@ -416,16 +591,18 @@ def collect(adapter: Adapter, context_path: Path) -> tuple[int, int, int]:
     found = adapter.metrics([r["statement_id"] for r in runs], context["started_at"])
 
     rows = [Metric(run["run_id"], **asdict(found.get(run["statement_id"], Metrics()))) for run in runs]
-    timed = sum(row.server_ms is not None for row in rows)
-    metered = sum(row.metered_units is not None for row in rows)
     path = context_path.with_name(f"{stem}.metrics.csv")
     old_by_id: dict[str, dict[str, str]] = {}
     if path.exists():
-        old = read_csv(path)
-        had = sum(bool(r["server_ms"]) for r in old), sum(bool(r["metered_units"]) for r in old)
-        if timed < had[0] or metered < had[1]:
-            raise RuntimeError(f"history now returns less than {path.name} already holds; the file was kept")
-        old_by_id = {r["run_id"]: r for r in old}
+        old_by_id = {r["run_id"]: r for r in read_csv(path)}
+        # Merging keeps every value of a run that is still in the log, so only a run missing from it can be lost.
+        measured = {run_id for run_id, r in old_by_id.items() if r["server_ms"] or r["metered_units"]}
+        lost = measured - {row.run_id for row in rows}
+        if lost:
+            raise RuntimeError(
+                f"{path.name} holds {len(lost)} run(s) that the log no longer has, such as {min(lost)}; "
+                "the file was kept"
+            )
     merged_rows = [_merge_metric(row, old_by_id.get(row.run_id)) for row in rows]
     for row in merged_rows:
         _validate_metric(row)
