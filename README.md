@@ -84,7 +84,7 @@ Finish with `uv run bench report`, `uv run bench chart` and `uv run bench plans 
 
 ## What I measured so far
 
-Only a local DuckDB session at 1 million orders. Sorting orders by date cut A3's scan from 9 of 9 row groups to 1 of 9 ([before](results/plans/duckdb/1m/baseline/A3.txt), [after](results/plans/duckdb/1m/clustered/A3.txt)). No query showed a measurable change in time: the queries take a fraction of a second at this size, and the laptop was busy.
+Only a local DuckDB session at 1 million orders. Sorting orders by date cut A3's scan from 9 of 9 row groups to 1 of 9 ([before](results/plans/duckdb/1m/baseline/A3.txt), [after](results/plans/duckdb/1m/clustered/A3.txt)). That is a change in work, not in time. Seven of the eight queries showed no measurable change in time. The summary flags A2 as faster, but that is not evidence of a gain: the queries take a fraction of a second at this size, the laptop was busy, and eight unadjusted comparisons produce at least one false finding about a third of the time.
 
 ## What I would change next
 

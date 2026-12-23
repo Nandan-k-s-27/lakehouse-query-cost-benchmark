@@ -3,10 +3,12 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 data/
-config/*.toml
+config/*
 !config/bench.example.toml
 *.duckdb
 *.duckdb.wal
 .env
+.env.*
 *.partial
+*.parquet.tmp
 build/

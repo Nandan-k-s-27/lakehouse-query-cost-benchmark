@@ -134,7 +134,8 @@ def _take(labels: np.ndarray, codes: np.ndarray) -> pa.Array:
 def make_orders(chunk: int, scale: Scale, seed_seq: np.random.SeedSequence) -> tuple[pa.Table, int]:
     """One chunk of orders, and the position of the first order inside the delta window.
 
-    Each chunk covers all 730 days, so no file can be skipped by date until a platform clusters the table.
+    Each chunk covers all 730 days, so no whole file can be skipped by date until a platform clusters the table.
+    Rows are in day order inside a chunk, so engines that skip row groups already skip some of them.
     """
     rows = scale.rows_per_chunk
     rng = np.random.default_rng(seed_seq)

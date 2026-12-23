@@ -12,14 +12,14 @@
 | products | 50,000 | 12 categories |
 | orders_delta | 1,000,000 | 80% updates and 20% inserts (0 deletes; about 4.1% of updates are no-ops), all dated in the last 30 days |
 
-Each orders file covers all 730 days, so no file can be skipped by date until a platform clusters the table. `results/expected/<size>/manifest.json` holds a fingerprint of every table. `bench generate` fails if your rows differ from it.
+Each orders file covers all 730 days, so no whole file can be skipped by date until a platform clusters the table. Rows are in day order inside each file, though, so an engine that skips below file level already skips some baseline data. Gains from clustering are therefore a lower bound on such engines. `results/expected/<size>/manifest.json` holds a fingerprint of every table. `bench generate` fails if your rows differ from it.
 
 > **Manifest reproducibility note:** the v1 schema stores `amount` as `float64` (summation order and platform libm `lognormal`/`exp()` implementations can affect least-significant bits). Candidate items for a future manifest v2 are `decimal128` amounts and null-bitmap fingerprinting.
 
 ## Rules
 
 1. Every platform loads the same files, and the totals are checked after loading.
-2. Every run's answer is compared with DuckDB's. Counts, keys and dates must be equal. Sums of `amount` may differ by one part in a billion, because floating-point addition depends on order. The tests also recompute all eight answers in plain Python.
+2. Every run's answer is compared with DuckDB's. Counts, keys and dates must be equal. Sums of `amount` may differ by one part in a trillion or half a cent, whichever is larger, because floating-point addition depends on order. The tests also recompute all eight answers in plain Python.
 3. The result cache is off, and the platform is asked to confirm it.
 4. One warm-up round, then seven measured rounds. Each round runs every query on every design once, in a new random order. The seed is saved.
 5. Report the median and the middle half of the runs, never the best run.
@@ -41,22 +41,26 @@ Similarly, *held cost* assumes compute billed strictly while each query executes
 
 | Measure | Formula |
 |---|---|
-| Held | median hours × units per hour × unit price × 1,000 |
-| Metered | median metered units × unit price × 1,000 |
+| Held | mean hours × units per hour × unit price × 1,000 |
+| Metered | mean metered units × unit price × 1,000 |
+
+Times are reported as medians, the typical run. Costs use the mean, because a bill adds up every run.
 
 | Platform | Metered units | Known gaps |
 |---|---|---|
 | Snowflake | `CREDITS_ATTRIBUTED_COMPUTE` plus query acceleration credits | Leaves out idle time and cloud services. Skips queries of about 100 ms or less. A gap between two queries in the same minute is charged to them |
 | Databricks | `active_usage_quantity` in `system.billing.attributed_cost`, or the `billing_by_principal` view for workspace admins | Beta. Leaves out idle time. It may be empty on Free Edition, and then only held cost is reported |
-| Fabric | `allocated_cpu_time_ms` ÷ 3,600,000 × 0.538 CU per vCore (CU-hours), the [published rate](https://learn.microsoft.com/en-us/fabric/enterprise/fabric-operations) | Compute is allocated in windows of at least a minute, so check the session total against the Capacity Metrics app within 14 days |
+| Fabric | `allocated_cpu_time_ms` ÷ 3,600,000 × 0.538 CU per vCore (CU-hours), the [published rate](https://learn.microsoft.com/en-us/fabric/enterprise/fabric-operations) | Valid only while query acceleration is off: with it, [the rate is 3.446](https://learn.microsoft.com/en-us/fabric/enterprise/fabric-operations). Compute is allocated in windows of at least a minute, so check the session total against the Capacity Metrics app within 14 days |
+
+**Fabric held cost is not comparable.** It multiplies time by the size of the capacity, but a warehouse can [burst](https://learn.microsoft.com/en-us/fabric/data-warehouse/burstable-capacity) above it (1 to 16 times on an F4) and pay that back later. Use metered cost for Fabric.
 
 Prices are list prices, stored with each session together with their source. On 23 December 2026 the Azure Retail Prices API listed $0.77 per DBU for Premium Serverless SQL and $0.20 per CU-hour for Fabric in Central India. Read the Snowflake credit price for your own edition and region.
 
 ## Is a difference real?
 
-`harness/stats.py` resamples both sets of runs 10,000 times and takes the middle 95% of the ratio of medians. If that interval includes 1, the finding is "no measurable change".
+`harness/stats.py` resamples the seven rounds 10,000 times and takes the middle 95% of the ratio of medians. Before and after from one round stay together, so a slow period that hits both cancels out. If that interval includes 1, the finding is "no measurable change".
 
-I simulated this with seven runs per side, no true difference and lognormal noise (1,500 trials for each of two noise levels). The interval contained the true ratio in 96% to 98% of trials, so it is slightly cautious. Note that with `n = 7` measured runs per side the bootstrap distribution has discrete granularity, and eight unadjusted 95% confidence intervals carry a `1 - 0.95^8 = 33.7%` family-wise false-positive rate under a global null, so treat borderline single-query findings cautiously.
+Simulated with seven rounds, no true difference and lognormal noise (4,000 trials), the interval contained the true ratio in about 93.5% of trials instead of 95%, so it is slightly optimistic. Note that with `n = 7` measured runs per side the bootstrap distribution has discrete granularity, and eight unadjusted 95% confidence intervals carry a `1 - 0.95^8 = 33.7%` family-wise false-positive rate under a global null, so treat borderline single-query findings cautiously.
 
 ## Differences between dialects
 
@@ -80,6 +84,7 @@ The tests translate all 24 cloud queries to DuckDB and compare the answers. That
 ## Limits
 
 - **Compute sizes differ.** An X-Small, a 2X-Small and an F4 are not equal hardware.
+- **"Clustered" includes the rewrite.** Building the clustered tables also rewrites their files (`OPTIMIZE ... FULL` on Databricks, `CREATE TABLE AS SELECT` elsewhere), so part of a gain may come from better-sized files.
 - **Snowflake generation 2 tunes itself.** [Snowflake Optima](https://docs.snowflake.com/en/user-guide/snowflake-optima) may add hidden indexes and learn better plans between runs. Look for times that fall steadily from round to round.
 - **Storage caches stay on.** The results describe a warm warehouse, and both designs compete for the same cache.
 - **Databricks may use deletion vectors** in M1, which postpones part of the rewriting cost.

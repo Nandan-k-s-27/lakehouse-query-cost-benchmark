@@ -15,7 +15,7 @@ One change at a time, three hours per platform. Numbers come from [results/summa
 **Sort orders by `order_ts`.** Hypothesis: A3 reads fewer row groups.
 
 - Plan before: 9 of 9 row groups scanned. Plan after: 1 of 9.
-- Time: no measurable change for any query. At this size A3 takes about 25 ms, and other programs were competing for the CPU.
+- Time: no measurable change for A3 or six other queries. A2 is flagged as faster (0.56, interval 0.50 to 0.87), which this session cannot confirm: eight unadjusted comparisons give at least one false finding about a third of the time, and other programs were competing for the CPU. Repeat it on an idle machine before believing it.
 - Conclusion: the layout works as expected, but this session cannot show whether it saves time.
 
 ## Planned, not measured yet
@@ -33,7 +33,7 @@ One change at a time, three hours per platform. Numbers come from [results/summa
 Designs outside the default run are named explicitly, together with the design they are compared with:
 
 ```bash
-uv run bench load databricks --orders 100m --variants statistics
+uv run bench load databricks --orders 100m --variants statistics --yes
 uv run bench run databricks --orders 100m --variants baseline,statistics --yes
 ```
 
@@ -41,7 +41,7 @@ For the two lakehouse designs, run `platforms/fabric/lakehouse_vorder.py` in a F
 
 ## Cost of tuning
 
-`bench load` records every build statement, and `summary.md` totals them. Snowflake can also charge for background clustering:
+`bench load` records every build statement, and `summary.md` adds up those that the platform meters and says how many that is. Fabric gives most build statements no label to find them by, so its total covers only a few. Snowflake can also charge for background clustering:
 
 ```sql
 SELECT table_name, version, SUM(credits_used) AS credits
