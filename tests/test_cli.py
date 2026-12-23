@@ -209,6 +209,17 @@ def test_example_config_parses_with_cloud_prices_commented_out():
             assert key not in parsed[platform]
 
 
+@pytest.mark.parametrize(("value", "ok"), [("false", True), ("true", True), ('"false"', False), ("0", False)])
+def test_fabric_query_acceleration_must_be_a_boolean(monkeypatch, tmp_path, value, ok):
+    prices = 'units_per_hour = 4\nunit_price_usd = 0.2\nprice_source = "p"\n'
+    _write_config(monkeypatch, tmp_path, f"[fabric]\n{prices}query_acceleration = {value}\n")
+    if ok:
+        assert load_config("fabric")["query_acceleration"] is (value == "true")
+    else:
+        with pytest.raises(SystemExit, match="query_acceleration"):
+            load_config("fabric")
+
+
 def test_unknown_design_is_refused():
     platform, _, _ = cli.open_platform("duckdb", 1_000_000)
     with pytest.raises(SystemExit, match="unknown design"):

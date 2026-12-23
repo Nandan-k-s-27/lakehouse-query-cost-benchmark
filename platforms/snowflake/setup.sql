@@ -17,6 +17,10 @@ CREATE WAREHOUSE IF NOT EXISTS ${warehouse}
   RESOURCE_MONITOR = ${warehouse}_MONITOR
   COMMENT = 'lakehouse-query-cost-benchmark';
 
+-- Applies a changed credit_quota to a monitor from an earlier setup. The harness first checks that the
+-- benchmark's own warehouse uses this monitor. Check that yourself if you run this file by hand.
+ALTER RESOURCE MONITOR ${warehouse}_MONITOR SET CREDIT_QUOTA = ${credit_quota};
+
 USE WAREHOUSE ${warehouse};
 
 CREATE DATABASE IF NOT EXISTS ${database} DATA_RETENTION_TIME_IN_DAYS = 0

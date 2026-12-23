@@ -5,22 +5,49 @@ from __future__ import annotations
 import re
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from harness.sqlfiles import Variant
+
+BENCHMARK_COMMENT = "lakehouse-query-cost-benchmark"  # setup.sql puts it on what the benchmark creates
+
+# A secret's value: in ODBC braces, in quotes (also JSON inside JSON), or up to the next separator.
+# A value that a shortened message cuts off is masked to the end.
+_SECRET_VALUE = (
+    r"(?:\[REDACTED\]"  # already masked, and an error text may pass through here twice
+    r"|\{(?:[^}]|\}\})*(?:\}|$)"
+    r"|\\\"[^\"]*(?:\"|$)"
+    r"|\"(?:[^\"\\]|\\.)*(?:\"|$)"
+    r"|'[^']*(?:'|$)"
+    r"|[^\s;&\"']+)"
+)
 _SECRET_PATTERNS = (
     (re.compile(r"(?i)(bearer\s+)[^\s,;\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(authorization\\?[\"']?\s*[:=]\s*\\?[\"']?basic\s+)[^\s,;\"'\\]+"), r"\1[REDACTED]"),
+    # Without the header name, only text that looks like Base64 counts: "basic authentication" is not a secret.
+    (
+        re.compile(r"\b([Bb]asic\s+)(?=[A-Za-z+/]*(?:[0-9=]|[a-z][A-Z]))[A-Za-z0-9+/]{8,}={0,2}(?![\w-])"),
+        r"\1[REDACTED]",
+    ),
     (
         re.compile(
             r"(?i)(?<![A-Za-z0-9_])"
-            r"(sig|accountkey|sharedaccesssignature|pwd|password|access_token|token)"
-            r"(\s*=\s*)([^\s;&\"']+)"
+            r"(accountkey|sharedaccesssignature|pwd|password|client_secret|(?:access|refresh|id)_token)"
+            r"(\\?[\"']?\s*[:=]\s*)" + _SECRET_VALUE
         ),
         r"\1\2[REDACTED]",
     ),
+    # "unexpected token: 'FROM'" is an ordinary SQL error, so these need an equals sign or a quoted JSON name.
+    (re.compile(r"(?i)(?<![A-Za-z0-9_])(sig|token)(\s*=\s*)" + _SECRET_VALUE), r"\1\2[REDACTED]"),
+    (re.compile(r"(?i)(\"token\\?\"\s*:\s*)" + _SECRET_VALUE), r"\1[REDACTED]"),
     (re.compile(r"dapi[A-Za-z0-9]{16,}"), "[REDACTED]"),
+    (re.compile(r"(?<![\w.+%-])[\w.+%-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"), "[REDACTED]"),
+    (re.compile(r"(?i)(?<![0-9a-z])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![0-9a-z])"), "[REDACTED]"),
 )
+_SHORTEST_PRIVATE_VALUE = 6  # masking a shorter one, such as "wh", would damage ordinary words
 _TRANSIENT_MARKERS = (
     "429",
     "503",
@@ -40,6 +67,21 @@ def redact_secrets(text: str) -> str:
     for pattern, replacement in _SECRET_PATTERNS:
         result = pattern.sub(replacement, result)
     return result
+
+
+def _refuse_unexpected_files(local: Mapping[Path, list[Path]], remote: Mapping[Path, Mapping[str, int]]) -> None:
+    """The load reads whole folders, so a Parquet file left by an earlier data set would be loaded as well."""
+    found = [
+        f"{folder.name}/{name}"
+        for folder, names in remote.items()
+        for name in sorted(set(names) - {file.name for file in local[folder]})
+        if name.lower().endswith(".parquet")
+    ]
+    if found:
+        raise RuntimeError(
+            f"the upload folder holds {len(found)} Parquet file(s) that this data set does not have, and they would "
+            f"be loaded too. Nothing was uploaded or deleted. Remove them and load again: {', '.join(found)}"
+        )
 
 
 def _is_transient(error: Exception) -> bool:
@@ -99,9 +141,13 @@ class Adapter(ABC):
 
     metered_unit: str | None = None
     metrics_lag = "none"
+    # Printed before setup.sql runs and after the teardown statements. {warehouse} and so on come from the config.
+    setup_warning: str | None = None
+    teardown_reminders: tuple[str, ...] = ()
 
     def __init__(self, config: dict) -> None:
         self.config = config
+        self._timeout_s: int | None = None
 
     def __enter__(self) -> Adapter:
         self.connect()
@@ -119,7 +165,10 @@ class Adapter(ABC):
 
     @abstractmethod
     def _run(self, sql: str, tag: str) -> tuple[list[str], list[tuple], str]:
-        """Execute, fetch every row, and return the columns, the rows and the platform's statement id."""
+        """Execute, fetch every row, and return the columns, the rows and the platform's statement id.
+
+        When an interrupt (KeyboardInterrupt) unwinds through this call, the statement must stop on the platform too.
+        """
 
     @abstractmethod
     def result_cache_is_off(self) -> bool:
@@ -145,16 +194,38 @@ class Adapter(ABC):
         """Placeholders available to the platform's SQL scripts."""
         return {}
 
-    def execute(self, sql: str, tag: str = "", *, timeout_s: int | None = None) -> Result:
-        started = time.perf_counter()
-        previous = getattr(self, "_timeout_s", None)
-        self._timeout_s = timeout_s
+    def preflight(self, variants: Sequence[Variant] = ()) -> None:
+        """Raise RuntimeError when the platform is not in the state that billable work assumes. May print warnings."""
+        return None
+
+    def verify_benchmark_owned(self) -> None:
+        """Raise RuntimeError unless the shared objects that a full teardown drops belong to the benchmark."""
+        raise RuntimeError("cannot confirm that the benchmark created these objects; refusing full teardown")
+
+    def _private_values(self) -> Iterable[str | None]:
+        """Hosts, ids and account names that must not reach a results file."""
+        return ()
+
+    def redact(self, text: str) -> str:
+        """Mask secrets and this adapter's private values. Longest first, because a host may contain an account."""
+        values = {str(value) for value in self._private_values() if value}
+        for value in sorted(values, key=len, reverse=True):
+            if len(value) >= _SHORTEST_PRIVATE_VALUE:
+                text = re.sub(rf"(?<!\w){re.escape(value)}(?!\w)", "[REDACTED]", text, flags=re.IGNORECASE)
+        return redact_secrets(text)
+
+    @contextmanager
+    def _statement_timeout(self, timeout_s: int | None) -> Iterator[None]:
+        """Hold the limit for one statement. This runs outside the measured time."""
+        previous, self._timeout_s = self._timeout_s, timeout_s
         try:
-            columns, rows, statement_id = self._run(sql, tag)
+            yield
         finally:
             self._timeout_s = previous
-        return Result(columns, rows, statement_id, (time.perf_counter() - started) * 1000)
 
-    def cancel(self, statement_id: str | None = None) -> None:
-        """Best-effort cancellation of an active statement. Must not raise."""
-        return None
+    def execute(self, sql: str, tag: str = "", *, timeout_s: int | None = None) -> Result:
+        with self._statement_timeout(timeout_s):
+            started = time.perf_counter()
+            columns, rows, statement_id = self._run(sql, tag)
+            client_ms = (time.perf_counter() - started) * 1000
+        return Result(columns, rows, statement_id, client_ms)

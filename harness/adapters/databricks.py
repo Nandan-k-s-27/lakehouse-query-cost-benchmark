@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from harness.adapters.base import Adapter, Metrics, _retry_idempotent, redact_secrets
+from harness.adapters.base import (
+    BENCHMARK_COMMENT,
+    Adapter,
+    Metrics,
+    _refuse_unexpected_files,
+    _retry_idempotent,
+)
 
 # The first needs account admin rights. The second holds the same rows for workspace admins.
 COST_TABLES = ("system.billing.attributed_cost", "system.billing_by_principal.attributed_cost")
 BATCH_SIZE = 50
+LONGEST_TIMEOUT_SECONDS = 172_800  # the documented range of STATEMENT_TIMEOUT ends at two days
+_UNKNOWN = object()
 _UNREADABLE_MARKERS = (
     "permission",
     "unauthorized",
@@ -31,7 +40,8 @@ GROUP BY usage_metadata.sql.statement_id
 
 
 def _sql_literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
+    # A backslash starts an escape sequence here, so a value could otherwise end the literal early.
+    return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
 
 
 def _is_unreadable_error(error: Exception) -> bool:
@@ -45,6 +55,12 @@ class DatabricksAdapter(Adapter):
     metered_unit = "DBU"
     metrics_lag = "minutes for timings and up to 24 hours for cost"
 
+    def __init__(self, config: dict) -> None:
+        super().__init__(config)
+        self._files = ""
+        self._host = ""
+        self._session_timeout: object = None  # what STATEMENT_TIMEOUT is set to; None is the platform's default
+
     def connect(self) -> None:
         from databricks import sql
         from databricks.sdk import WorkspaceClient
@@ -53,9 +69,10 @@ class DatabricksAdapter(Adapter):
         host = self._client.config.host
         if not host:
             raise RuntimeError("Databricks workspace host is not configured")
+        self._host = host.removeprefix("https://").rstrip("/")
         self._warehouse_id = self.config["warehouse_id"]
         self._db = sql.connect(
-            server_hostname=host.removeprefix("https://").rstrip("/"),
+            server_hostname=self._host,
             http_path=f"/sql/1.0/warehouses/{self._warehouse_id}",
             credentials_provider=lambda: self._client.config.authenticate,
         )
@@ -69,19 +86,56 @@ class DatabricksAdapter(Adapter):
     def close(self) -> None:
         self._db.close()
 
-    def cancel(self, statement_id: str | None = None) -> None:
-        try:
-            if statement_id and hasattr(self, "_client"):
-                self._client.statement_execution.cancel_execution(statement_id)
-        except Exception:
-            pass
+    def _private_values(self) -> tuple[str | None, ...]:
+        return self._host, self._host.split(".")[0], self.config.get("warehouse_id")
 
     def _query(self, sql: str) -> tuple[list[str], list[tuple], str]:
         with self._db.cursor() as cursor:
-            cursor.execute(sql)
-            columns = [column[0] for column in cursor.description or []]
-            rows = [tuple(row) for row in cursor.fetchall()] if columns else []
-            return columns, rows, cursor.query_id
+            try:
+                cursor.execute(sql)
+                columns = [column[0] for column in cursor.description or []]
+                rows = [tuple(row) for row in cursor.fetchall()] if columns else []
+                return columns, rows, cursor.query_id
+            except Exception:
+                raise
+            except BaseException:
+                # An interrupt leaves the statement running. Cancel here and not in a signal handler, which could
+                # start this request in the middle of another one on the same connection.
+                with suppress(Exception):
+                    cursor.cancel()
+                raise
+
+    def _set_session_timeout(self, timeout_s: int | None) -> None:
+        if timeout_s == self._session_timeout:
+            return
+        self._session_timeout = _UNKNOWN  # until the statement below succeeds
+        self._query("RESET STATEMENT_TIMEOUT" if timeout_s is None else f"SET STATEMENT_TIMEOUT = {timeout_s}")
+        self._session_timeout = timeout_s
+
+    @contextmanager
+    def _statement_timeout(self, timeout_s: int | None) -> Iterator[None]:
+        """The limit is a session setting, so set it before the measured time starts and reset it afterwards."""
+        if timeout_s is not None and (type(timeout_s) is not int or not 1 <= timeout_s <= LONGEST_TIMEOUT_SECONDS):
+            raise ValueError(f"a Databricks timeout must be 1 to {LONGEST_TIMEOUT_SECONDS} whole seconds")
+        self._set_session_timeout(timeout_s)
+        try:
+            yield
+        finally:
+            # A failed reset must not discard the measurement. The next statement tries it again.
+            with suppress(Exception):
+                self._set_session_timeout(None)
+
+    def verify_benchmark_owned(self) -> None:
+        """Refuse full teardown if somebody else's bench_files schema would be dropped. A missing one is fine."""
+        catalog = self.config["catalog"]
+        rows = self._query(
+            f"SELECT comment FROM {catalog}.information_schema.schemata WHERE schema_name = 'bench_files'"
+        )[1]
+        if rows and rows[0][0] != BENCHMARK_COMMENT:
+            raise RuntimeError(
+                f"schema {catalog}.bench_files has comment {self.redact(str(rows[0][0]))!r}, "
+                f"expected {BENCHMARK_COMMENT!r}; refusing full teardown"
+            )
 
     def _run(self, sql: str, tag: str) -> tuple[list[str], list[tuple], str]:
         return self._query(sql)
@@ -104,18 +158,24 @@ class DatabricksAdapter(Adapter):
         }
 
     def script_values(self) -> dict[str, str]:
-        return {"catalog": self.config["catalog"], "files": getattr(self, "_files", "")}
+        return {"catalog": self.config["catalog"], "files": self._files}
 
     def upload(self, data: Path, scale: str) -> None:
         self._files = f"/Volumes/{self.config['catalog']}/bench_files/parquet/{scale}"
-        for folder in sorted(p for p in data.iterdir() if p.is_dir()):
+        folders = {p: sorted(p.glob("*.parquet")) for p in sorted(data.iterdir()) if p.is_dir()}
+        present = {}
+        for folder in folders:
             target = f"{self._files}/{folder.name}"
             self._client.files.create_directory(target)
             entries = _retry_idempotent(lambda target=target: list(self._client.files.list_directory_contents(target)))
-            present = {f.name: f.file_size for f in entries}
-            for file in sorted(folder.glob("*.parquet")):
-                if present.get(file.name) != file.stat().st_size:
-                    self._client.files.upload_from(f"{target}/{file.name}", str(file), overwrite=True)
+            present[folder] = {f.name: f.file_size for f in entries}
+        _refuse_unexpected_files(folders, present)
+        for folder, files in folders.items():
+            for file in files:
+                if present[folder].get(file.name) != file.stat().st_size:
+                    self._client.files.upload_from(
+                        f"{self._files}/{folder.name}/{file.name}", str(file), overwrite=True
+                    )
 
     def _dbu(self, statement_ids: Sequence[str], started_at: str) -> dict[str, float]:
         """Attributed DBU per statement, or nothing when this user can read neither table."""
@@ -135,7 +195,7 @@ class DatabricksAdapter(Adapter):
                             totals[statement_id] = totals.get(statement_id, 0.0) + float(dbu)
             except Exception as error:
                 if _is_unreadable_error(error):
-                    print(f"  {table} is not readable: {redact_secrets(str(error)).splitlines()[0][:160]}")
+                    print(f"  {table} is not readable: {self.redact(str(error)).splitlines()[0][:160]}")
                     continue
                 raise
             # Table was readable; return immediately even if empty (e.g., billing lag) to skip redundant fallback.

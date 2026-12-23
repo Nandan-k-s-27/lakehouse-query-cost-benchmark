@@ -13,5 +13,5 @@ DROP TABLE IF EXISTS clustered_${scale}.products;
 DROP TABLE IF EXISTS clustered_${scale}.orders_delta;
 DROP SCHEMA IF EXISTS baseline_${scale};
 DROP SCHEMA IF EXISTS clustered_${scale};
--- If this warehouse had result set caching enabled before the benchmark, restore it manually:
--- ALTER DATABASE [${warehouse}] SET RESULT_SET_CACHING ON;
+-- If this warehouse had result set caching on before the benchmark, turn it on again yourself. `bench teardown
+-- fabric` prints the statement.

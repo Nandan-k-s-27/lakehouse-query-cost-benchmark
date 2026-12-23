@@ -6,9 +6,15 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
-from harness.adapters.base import Adapter, Metrics, _retry_idempotent, redact_secrets
+from harness.adapters.base import (
+    BENCHMARK_COMMENT,
+    Adapter,
+    Metrics,
+    _refuse_unexpected_files,
+    _retry_idempotent,
+)
+from harness.sqlfiles import Variant
 
-BENCHMARK_COMMENT = "lakehouse-query-cost-benchmark"
 METRICS_BATCH_SIZE = 200
 _SIMPLE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 
@@ -24,6 +30,11 @@ def _object_match_name(name: str) -> str:
     if name.startswith('"') and name.endswith('"') and len(name) >= 2:
         return name[1:-1].replace('""', '"')
     return name.upper()
+
+
+def _monitor_name(warehouse: dict) -> str | None:
+    name = str(warehouse.get("resource_monitor") or "")
+    return None if name.lower() in ("", "null") else name
 
 
 HISTORY_SQL = """
@@ -44,6 +55,11 @@ class SnowflakeAdapter(Adapter):
     metered_unit = "credit"
     metrics_lag = "up to 45 minutes for timings and up to 8 hours for credits"
 
+    def __init__(self, config: dict) -> None:
+        super().__init__(config)
+        self._db = None
+        self._files = ""
+
     def connect(self) -> None:
         import snowflake.connector
 
@@ -63,21 +79,15 @@ class SnowflakeAdapter(Adapter):
     def close(self) -> None:
         self._db.close()
 
-    def cancel(self, statement_id: str | None = None) -> None:
-        try:
-            if statement_id:
-                with self._db.cursor() as cursor:
-                    cursor.execute("SELECT SYSTEM$CANCEL_QUERY(%s)", (statement_id,))
-            elif hasattr(self._db, "cancel"):
-                self._db.cancel()
-        except Exception:
-            pass
+    def _private_values(self) -> tuple[str | None, ...]:
+        db = self._db
+        return () if db is None else (db.host, db.account, db.user)
 
     def _query(self, sql: str, params: Sequence | None = None) -> tuple[list[str], list[tuple], str]:
-        timeout_s = getattr(self, "_timeout_s", None)
+        # On an interrupt the driver aborts the query on the server itself, before it re-raises (sf_core_python.pyi).
         with self._db.cursor() as cursor:
-            if timeout_s is not None:
-                cursor.execute(sql, params, timeout=timeout_s)
+            if self._timeout_s is not None:
+                cursor.execute(sql, params, timeout=self._timeout_s)
             else:
                 cursor.execute(sql, params)
             return [c[0].lower() for c in cursor.description or []], cursor.fetchall(), cursor.sfqid
@@ -99,11 +109,50 @@ class SnowflakeAdapter(Adapter):
             obj = self._find_object(kind, name)
             if obj is not None and obj.get("comment") != BENCHMARK_COMMENT:
                 raise RuntimeError(
-                    f"{kind[:-1].lower()} {name!r} has comment {redact_secrets(str(obj.get('comment')))!r}, "
+                    f"{kind[:-1].lower()} {name!r} has comment {self.redact(str(obj.get('comment')))!r}, "
                     f"expected {BENCHMARK_COMMENT!r}; refusing full teardown"
                 )
 
+    def _benchmark_warehouse(self) -> dict:
+        """The warehouse, refused unless it is the X-Small one that setup.sql creates."""
+        warehouse = self._find_object("WAREHOUSES", self._warehouse)
+        if warehouse is None:
+            raise RuntimeError(f"warehouse {self._warehouse} does not exist; run `bench load snowflake` first")
+        if warehouse.get("comment") != BENCHMARK_COMMENT:
+            raise RuntimeError(
+                f"warehouse {self._warehouse} does not have the comment {BENCHMARK_COMMENT!r}, so the benchmark did "
+                "not create it; name a new warehouse in the config, or have an admin run platforms/snowflake/setup.sql"
+            )
+        if warehouse.get("size") != "X-Small":
+            raise RuntimeError(f"warehouse {self._warehouse} is {warehouse.get('size')}, but prices assume X-Small")
+        return warehouse
+
+    def preflight(self, variants: Sequence[Variant] = ()) -> None:
+        """Only SHOW statements, so that a role without admin rights can run it after `--skip-setup`."""
+        if _monitor_name(self._benchmark_warehouse()) is None:
+            print(
+                f"  warning: no resource monitor is visible on warehouse {self._warehouse}, so credits may have no "
+                "limit. Ignore this if an admin attached one that your role cannot see."
+            )
+        for variant in variants:
+            if variant.name != "search_optimization":
+                continue
+            columns, rows, _ = self._query(f"SHOW TABLES LIKE 'ORDERS' IN SCHEMA {variant.schema}")
+            progress = [row[columns.index("search_optimization_progress")] for row in rows]
+            if len(progress) != 1 or progress[0] is None or float(progress[0]) != 100:
+                raise RuntimeError(
+                    f"{variant.schema}.orders needs search_optimization_progress = 100, but Snowflake reports "
+                    f"{progress[0] if progress else 'no such table'}; the index builds in the background, so try later"
+                )
+
     def _run(self, sql: str, tag: str) -> tuple[list[str], list[tuple], str]:
+        if sql.startswith("ALTER RESOURCE MONITOR"):
+            # From setup.sql. CREATE ... IF NOT EXISTS leaves a monitor that was already there, and it may be
+            # someone else's. It is ours only when the benchmark's own warehouse uses it.
+            monitor = f"{self._warehouse}_MONITOR"
+            if (_monitor_name(self._benchmark_warehouse()) or "").upper() != monitor.upper():
+                print(f"  {monitor} is not the monitor of warehouse {self._warehouse}; its quota was not changed")
+                return [], [], ""
         return self._query(sql)
 
     def result_cache_is_off(self) -> bool:
@@ -129,14 +178,25 @@ class SnowflakeAdapter(Adapter):
             "database": self.config["database"],
             "warehouse": self._warehouse,
             "credit_quota": str(self.config.get("credit_quota", 10)),
-            "files": getattr(self, "_files", ""),
+            "files": self._files,
         }
+
+    def _staged_files(self, table: str) -> dict[str, int]:
+        """Size of each staged file by its path below the table's folder. COPY INTO reads subfolders as well."""
+        columns, rows, _ = self._query(f"LIST @{self._files}/{table}/")
+        if not rows:
+            return {}
+        name, size = columns.index("name"), columns.index("size")
+        folder = f"{self._files.rsplit('/', 1)[1]}/{table}/"
+        return {str(row[name]).split(folder, 1)[-1]: int(row[size]) for row in rows}
 
     def upload(self, data: Path, scale: str) -> None:
         self._files = f"{self.config['database']}.files.parquet/{scale}"
-        for folder in sorted(p for p in data.iterdir() if p.is_dir()):
+        folders = {p: sorted(p.glob("*.parquet")) for p in sorted(data.iterdir()) if p.is_dir()}
+        present = {folder: self._staged_files(folder.name) for folder, files in folders.items() if files}
+        _refuse_unexpected_files(folders, present)
+        for folder, files in folders.items():
             stage = f"@{self._files}/{folder.name}/"
-            files = sorted(folder.glob("*.parquet"))
             if not files:
                 source = f"{folder.resolve().as_posix()}/*.parquet".replace("'", "\\'")
                 self._query(
@@ -144,14 +204,8 @@ class SnowflakeAdapter(Adapter):
                     "AUTO_COMPRESS = FALSE SOURCE_COMPRESSION = NONE PARALLEL = 8 OVERWRITE = FALSE"
                 )
                 continue
-            columns, rows, _ = self._query(f"LIST {stage}")
-            present: dict[str, int] = {}
-            if rows and "name" in columns and "size" in columns:
-                name_idx, size_idx = columns.index("name"), columns.index("size")
-                for row in rows:
-                    present[Path(str(row[name_idx])).name] = int(row[size_idx])
             for file in files:
-                if present.get(file.name) == file.stat().st_size:
+                if present[folder].get(file.name) == file.stat().st_size:
                     continue
                 source = file.resolve().as_posix().replace("'", "\\'")
                 self._query(
