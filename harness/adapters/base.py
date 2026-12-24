@@ -51,7 +51,7 @@ _SECRET_PATTERNS = (
         r"\1\2[REDACTED]",
     ),
     (re.compile(r"\beyJ[\w-]{8,}(?:\.[\w-]*)*"), "[REDACTED]"),  # a JSON web token
-    (re.compile(r"(?i)(\"token\\?\"\s*:\s*)" + _SECRET_VALUE), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(\"(?:token|signature|credential)\\?\"\s*:\s*)" + _SECRET_VALUE), r"\1[REDACTED]"),
     (re.compile(r"dapi[A-Za-z0-9]{16,}"), "[REDACTED]"),
     (re.compile(r"(?<![\w.+%-])[\w.+%-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"), "[REDACTED]"),
     (re.compile(r"(?i)(?<![0-9a-z])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![0-9a-z])"), "[REDACTED]"),
@@ -160,7 +160,10 @@ class Adapter(ABC):
         self.config = config
         self._timeout_s: int | None = None
         self._work_ms: float | None = None  # how long the last interruptible call took inside its thread
-        self.metering_rejected = False  # set by metrics(): costs of this session, saved ones too, are not valid
+        # Set by metrics(): costs of this session, saved ones too, are not valid. Final means that no change in the
+        # config can make them valid.
+        self.metering_rejected = False
+        self.metering_rejection_is_final = False
         self._abandoned = False  # a statement did not stop, and its thread still uses the connection
 
     def __enter__(self) -> Adapter:
@@ -240,8 +243,11 @@ class Adapter(ABC):
         """
         results: list[T] = []
         errors: list[BaseException] = []
+        stopped = threading.Event()
 
         def run() -> None:
+            if stopped.is_set():  # the interrupt came before this thread had really started
+                return
             started = time.perf_counter()  # in here, so that a busy machine's thread switches are not measured
             try:
                 results.append(work())
@@ -255,6 +261,7 @@ class Adapter(ABC):
             while thread.is_alive():
                 thread.join(JOIN_SECONDS)
         except BaseException:
+            stopped.set()
             self._abandoned = True  # until the thread has ended, whatever interrupts the wait
             deadline = time.monotonic() + CANCEL_WAIT_SECONDS
             while thread.is_alive() and time.monotonic() < deadline:

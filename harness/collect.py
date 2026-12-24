@@ -8,7 +8,7 @@ from dataclasses import asdict, fields, replace
 from pathlib import Path
 
 from harness.adapters.base import Adapter, Metrics
-from harness.records import Metric, atomic_open, metrics_path, read_csv, read_json, runs_path
+from harness.records import Metric, atomic_open, metrics_path, read_csv, read_json, runs_path, write_json
 
 
 def _parse_metric_value(name: str, raw: str):
@@ -66,7 +66,11 @@ def collect(adapter: Adapter, context_path: Path) -> tuple[int, int, int]:
     path = metrics_path(context_path)
     old_by_id: dict[str, dict[str, str]] = {}
     if path.exists():
-        old_by_id = {r["run_id"]: r for r in read_csv(path)}
+        old = read_csv(path)
+        damaged = [r["run_id"] for r in old if None in r or None in r.values()]  # too many or too few columns
+        if damaged:
+            raise RuntimeError(f"{path.name} has a damaged row, {damaged[0]}; the file was kept")
+        old_by_id = {r["run_id"]: r for r in old}
         # Merging keeps every value of a run that is still in the log, so only a run missing from it can be lost.
         measured = {run_id for run_id, r in old_by_id.items() if r["server_ms"] or r["metered_units"]}
         lost = measured - {row.run_id for row in rows}
@@ -76,7 +80,10 @@ def collect(adapter: Adapter, context_path: Path) -> tuple[int, int, int]:
                 "the file was kept"
             )
     merged_rows = [_merge_metric(row, old_by_id.get(row.run_id)) for row in rows]
-    if adapter.metering_rejected:
+    if adapter.metering_rejection_is_final and not context.get("metering_rejected"):
+        # Remembered, because the statement that proves it leaves the platform's history before later ones do.
+        write_json(context_path, context | {"metering_rejected": True})
+    if adapter.metering_rejected or context.get("metering_rejected"):
         merged_rows = [replace(row, metered_units=None) for row in merged_rows]
     for row in merged_rows:
         _validate_metric(row)

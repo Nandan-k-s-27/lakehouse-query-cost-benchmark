@@ -91,4 +91,20 @@ They also found these new problems, all fixed with a regression test:
 | P4 | `--orders 100500` still meant 100k for `teardown` and `plans` |
 | P4 | `bench run` ended with an error although a repeated warm-up had made the session `ok` |
 
-The corrections themselves were tested, but not audited a second time by an independent reviewer.
+## Final audit
+
+A third auditor reviewed these corrections, the automation and the refactoring. All corrections except two were approved: C31 still gave
+a traceback when a platform could not be reached, and an interrupt in the first instant of a thread's life was still lost. In 2,079
+comparisons of old and new code, the refactoring changed one behaviour. All of the following are now fixed with a test:
+
+| Severity | Issue |
+|---|---|
+| P2 | `bench auto` could upload and load before it noticed a wrong `--runs` or data that is not the published set |
+| P3 | `bench publish` stopped when one platform could not be reached, and wrote no summary |
+| P3 | C31: a missing driver or a failed sign-in gave a traceback |
+| P4 | A metrics row that was cut short was accepted after the refactoring. It is refused again |
+| P4 | An interrupt before the statement's thread had really started did not stop it |
+| P4 | A rejected Fabric cost could return after the proof had left Fabric's history |
+| P4 | A signature in JSON was not masked |
+
+These last seven corrections have regression tests, but no independent auditor has reviewed them.

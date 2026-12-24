@@ -7,7 +7,7 @@ import difflib
 import os
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import pyarrow as pa
@@ -30,7 +30,7 @@ from harness.resume import (
     settle,
     steps_to_resume,
 )
-from harness.runner import MEASURED_RUNS, SessionStopped, run_session, schedule
+from harness.runner import MEASURED_RUNS, run_session, schedule
 from harness.sqlfiles import (
     PLATFORMS,
     QUERY_IDS,
@@ -82,6 +82,11 @@ def require_yes(platform: Platform, yes: bool, action: str) -> None:
         raise SystemExit(f"this {action} on {platform.label}; add --yes to go ahead")
 
 
+def require_positive_runs(runs: int | None) -> None:
+    if runs is not None and runs < 1:
+        raise SystemExit("--runs must be at least 1")
+
+
 def open_platform(name: str, orders: int) -> tuple[Platform, dict, Adapter]:
     refuse_cloud_in_ci(name)
     config = load_config(name)
@@ -92,6 +97,19 @@ def open_platform(name: str, orders: int) -> tuple[Platform, dict, Adapter]:
 
 def teardown_values(platform_name: str, config: dict, orders: int) -> dict[str, str]:
     return {"scale": scale_name(orders)} | {key: config[key] for key in IDENTIFIER_KEYS[platform_name]}
+
+
+@contextmanager
+def connected(adapter: Adapter) -> Iterator[None]:
+    """`with adapter`, but a failed sign-in or a missing driver is one line."""
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(adapter)
+        except ModuleNotFoundError:
+            raise  # dispatch() names the extra to install
+        except Exception as error:
+            raise SystemExit(f"cannot connect: {adapter.describe(error)}") from None
+        yield
 
 
 @contextmanager
@@ -182,7 +200,7 @@ def cmd_load(args: argparse.Namespace) -> None:
     require_yes(platform, args.yes, "uploads files and runs billable DDL")
     manifest = read_manifest(args.orders)
     variants = pick_variants(platform, args.variants)
-    with adapter:
+    with connected(adapter):
         setup = ROOT / "platforms" / args.platform / "setup.sql"
         if setup.exists() and not args.skip_setup:
             if adapter.setup_warning:
@@ -211,7 +229,7 @@ def cmd_expected(args: argparse.Namespace) -> None:
     answers = ExpectedAnswers(RESULTS / "expected" / scale_name(args.orders))
     manifest = read_manifest(args.orders)
     require_published_data(manifest, args.orders)
-    with adapter:
+    with connected(adapter):
         problems = verify_loaded(adapter, schema, manifest)
         if problems:
             raise SystemExit("\n".join(problems))
@@ -258,13 +276,10 @@ def cmd_run(args: argparse.Namespace) -> None:
         _run(args)
     except ResumeError as error:
         raise SystemExit(f"cannot resume {args.resume}: {error}") from None
-    except SessionStopped as error:
-        raise SystemExit(str(error)) from None
 
 
 def _run(args: argparse.Namespace) -> None:
-    if args.runs is not None and args.runs < 1:
-        raise SystemExit("--runs must be at least 1")
+    require_positive_runs(args.runs)
     if args.timeout is not None and args.timeout <= 0:
         raise SystemExit("--timeout must be a positive number of seconds")
     stored = load_resume(Path(args.resume)) if args.resume else None
@@ -287,7 +302,7 @@ def _run(args: argparse.Namespace) -> None:
         raise SystemExit(str(error)) from None
     manifest = read_manifest(args.orders)
     require_published_data(manifest, args.orders)
-    with adapter:
+    with connected(adapter):
         with refusals_in_one_line(adapter):
             adapter.preflight(variants)
         if stored:
@@ -296,20 +311,21 @@ def _run(args: argparse.Namespace) -> None:
             problems = verify_loaded(adapter, variant.schema, manifest)
             if problems:
                 raise SystemExit("\n".join(problems))
-        path = run_session(
-            adapter,
-            platform,
-            variants,
-            args.orders,
-            answers,
-            args.out,
-            context,
-            measured,
-            seed,
-            only,
-            timeout_s=timeout_s,
-            resume_from=stored.path if stored else None,
-        )
+        with refusals_in_one_line(adapter):  # such as a result cache that is on, or three failures in a row
+            path = run_session(
+                adapter,
+                platform,
+                variants,
+                args.orders,
+                answers,
+                args.out,
+                context,
+                measured,
+                seed,
+                only,
+                timeout_s=timeout_s,
+                resume_from=stored.path if stored else None,
+            )
     print(f"wrote {path}")
     if read_json(path)["status"] != "ok":  # a failed warm-up that was repeated does not count
         runs = read_csv(runs_path(path))
@@ -330,7 +346,8 @@ def cmd_collect(args: argparse.Namespace) -> None:
     if not paths:
         raise SystemExit(f"no {args.platform} session found in {args.out}")
     failed = []
-    with adapters.create(args.platform, load_config(args.platform)) as adapter:
+    adapter = adapters.create(args.platform, load_config(args.platform))
+    with connected(adapter):
         for path in paths:
             session = session_name(path)
             try:
@@ -359,7 +376,7 @@ def cmd_plans(args: argparse.Namespace) -> None:
     platform, _, adapter = open_platform(args.platform, args.orders)
     require_yes(platform, args.yes, "clones tables for M1.setup and runs billable EXPLAIN statements")
     variants = pick_variants(platform, args.variants)
-    with adapter:
+    with connected(adapter):
         with refusals_in_one_line(adapter):
             adapter.preflight(variants)
         for variant in variants:
@@ -406,11 +423,11 @@ def cmd_chart(args: argparse.Namespace) -> None:
 def _step(*argv: str) -> None:
     """Run another bench command exactly as a user would type it."""
     print(f"\n== bench {' '.join(argv)}", flush=True)
-    args = parser().parse_args(argv)
-    args.function(args)
+    dispatch(parser().parse_args(argv))
 
 
 def cmd_auto(args: argparse.Namespace) -> None:
+    require_positive_runs(args.runs)
     local = args.platform == "duckdb"
     platform, _, _ = open_platform(args.platform, args.orders)  # a config mistake shows before the long steps
     require_yes(platform, args.yes, "uploads files, runs billable DDL and runs billable queries")
@@ -420,6 +437,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
     yes = () if local else ("--yes",)
     if not (data_folder(args.orders) / "parquet" / "manifest.json").exists():
         _step("generate", *size)
+    require_published_data(read_manifest(args.orders), args.orders)  # before paying for the load of wrong data
     expected = RESULTS / "expected" / scale_name(args.orders)
     if not all((expected / name).exists() for name in ("manifest.json", *(f"{q}.parquet" for q in QUERY_IDS))):
         _step("load", "duckdb", *size, "--variants", "baseline", "--out", str(build))
@@ -464,7 +482,7 @@ def cmd_teardown(args: argparse.Namespace) -> None:
         print(f"REMINDER: {reminder.format_map(config)}")
     if not args.yes:
         raise SystemExit("nothing was removed; add --yes to run the statements above")
-    with adapter:
+    with connected(adapter):
         if args.all:
             with refusals_in_one_line(adapter):
                 adapter.verify_benchmark_owned()
@@ -541,11 +559,7 @@ def parser() -> argparse.ArgumentParser:
     return root
 
 
-def main() -> None:
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):  # redirected output on Windows cannot encode every character
-            stream.reconfigure(errors="backslashreplace")
-    args = parser().parse_args()
+def dispatch(args: argparse.Namespace) -> None:
     try:
         args.function(args)
     except ModuleNotFoundError as error:
@@ -553,6 +567,13 @@ def main() -> None:
         if package not in EXTRAS:
             raise
         raise SystemExit(f"{package} is not installed; run `uv sync --extra {EXTRAS[package]}`") from None
+
+
+def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):  # redirected output on Windows cannot encode every character
+            stream.reconfigure(errors="backslashreplace")
+    dispatch(parser().parse_args())
 
 
 if __name__ == "__main__":

@@ -806,6 +806,7 @@ def steps(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "_step", lambda *argv: seen.append(argv))
     monkeypatch.setattr(cli, "RESULTS", tmp_path / "results")
     monkeypatch.setattr(cli, "data_folder", lambda _orders: tmp_path / "data")
+    monkeypatch.setattr(cli, "read_manifest", lambda _orders: {"chunks": 1, "tables": {}})
     return seen
 
 
@@ -832,7 +833,7 @@ def test_auto_skips_data_and_answers_that_exist(steps, tmp_path, monkeypatch):
     names = ["manifest.json", *(f"{q}.parquet" for q in cli.QUERY_IDS)]
     for path in [tmp_path / "data/parquet/manifest.json", *(tmp_path / "results/expected/1m" / n for n in names)]:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
+        path.write_text('{"chunks": 1, "tables": {}}', encoding="utf-8")
     _auto("snowflake", "--yes")
     assert [s[:2] for s in steps] == [("load", "snowflake"), ("run", "snowflake")]
     assert all("--yes" in s and str(tmp_path / "results" / "raw") in s for s in steps)
@@ -843,6 +844,54 @@ def test_auto_asks_before_it_spends_or_generates_anything(steps, tmp_path, monke
     with pytest.raises(SystemExit, match="add --yes"):
         _auto("snowflake")
     assert steps == []
+
+
+def test_auto_refuses_a_bad_option_or_other_data_before_it_pays(steps, tmp_path, monkeypatch):
+    _write_config(monkeypatch, tmp_path, VALID_SNOWFLAKE_TOML)
+    with pytest.raises(SystemExit, match="--runs must be at least 1"):
+        _auto("snowflake", "--yes", "--runs", "0")
+    assert steps == []
+    published = tmp_path / "results/expected/1m/manifest.json"
+    published.parent.mkdir(parents=True)
+    published.write_text('{"chunks": 2, "tables": {}}', encoding="utf-8")
+    with pytest.raises(SystemExit, match="does not match the published manifest"):
+        _auto("snowflake", "--yes")
+    assert [s[0] for s in steps] == ["generate"]
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (RuntimeError("install 'ODBC Driver 18' for PRIVATE"), "cannot connect: install 'ODBC Driver 18'"),
+        (ModuleNotFoundError("no pyodbc", name="pyodbc"), "--extra fabric"),
+    ],
+)
+def test_a_platform_that_cannot_connect_is_one_line_and_does_not_stop_publish(
+    monkeypatch, tmp_path, capsys, error, message
+):
+    class Unreachable(RecordingAdapter):
+        def connect(self):
+            raise error
+
+    _write_config(monkeypatch, tmp_path, VALID_FABRIC_TOML)
+    raw = tmp_path / "results" / "raw"
+    raw.mkdir(parents=True)
+    build = {"kind": "build", "platform": "fabric", "variants": {}, "orders": 1, "started_at": "2026-12-24"}
+    (raw / "build-1.context.json").write_text(json.dumps(build), encoding="utf-8")
+    CsvLog(raw / "build-1.runs.csv", Run).close()
+    monkeypatch.setattr(cli, "RESULTS", tmp_path / "results")
+    monkeypatch.setattr(cli.adapters, "create", lambda *_: Unreachable())
+    with pytest.raises(SystemExit, match="without new metrics from: fabric"):
+        bench("publish")
+    output = capsys.readouterr().out
+    assert message in output and "PRIVATE" not in output
+    assert (tmp_path / "results" / "summary.md").exists()
+
+
+def test_a_result_cache_that_is_on_is_one_line(offline, monkeypatch):
+    monkeypatch.setattr(offline, "result_cache_is_off", lambda: False)
+    with pytest.raises(SystemExit, match="result cache is on"):
+        bench(*RUN)
 
 
 def test_publish_collects_what_was_measured_and_reports_even_after_a_failure(steps, tmp_path, monkeypatch):

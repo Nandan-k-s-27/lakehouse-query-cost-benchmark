@@ -247,7 +247,7 @@ class FabricAdapter(Adapter):
                         client.upload_data(stream, overwrite=True, max_concurrency=4)
 
     def metrics(self, statement_ids: Sequence[str], started_at: str) -> dict[str, Metrics]:
-        self.metering_rejected = False
+        self.metering_rejected = self.metering_rejection_is_final = False
         if not statement_ids:
             return {}
         found: dict[str, Metrics] = {}
@@ -271,6 +271,7 @@ class FabricAdapter(Adapter):
                         metered_units=None if cpu_ms is None else float(cpu_ms) / 3_600_000 * CU_PER_VCORE,
                     ),
                 )
+        self.metering_rejection_is_final = accelerated
         reason = None
         if self.config.get("query_acceleration") is not False:
             reason = "[fabric] in the config does not state query_acceleration = false"

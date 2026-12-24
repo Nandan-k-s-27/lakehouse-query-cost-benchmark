@@ -158,6 +158,14 @@ def test_collect_fills_in_later_and_never_loses_data(answers, tmp_path):
     adapter.history = {ids[0]: Metrics(server_ms=6.0)}
     assert collect(adapter, path) == (32, 32, 32)
 
+    whole = metrics.read_bytes()
+    metrics.write_bytes(whole.replace(b"\n", b"\nx,1\n", 1))  # a row that was cut short
+    cut = metrics.read_bytes()
+    with pytest.raises(RuntimeError, match="damaged row, x"):
+        collect(adapter, path)
+    assert metrics.read_bytes() == cut
+    metrics.write_bytes(whole)
+
     log = path.with_name(path.name.replace("context.json", "runs.csv"))
     log.write_text("".join(log.read_text("utf-8").splitlines(keepends=True)[:-1]), encoding="utf-8")
     before = metrics.read_bytes()

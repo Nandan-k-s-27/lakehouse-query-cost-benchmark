@@ -719,6 +719,24 @@ def test_an_interrupt_in_the_instant_a_statement_starts_still_cancels_it(monkeyp
     assert "cancel" in events and events[-1] == "close"
 
 
+def test_an_interrupt_before_the_thread_runs_means_the_statement_never_starts(monkeypatch, fabric):
+    events, held = [], []
+    fabric._db = SimpleNamespace(cursor=lambda: BlockingCursor(events), close=lambda: None)
+    real = threading.Thread.start
+
+    def start(self):
+        held.append(self)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", start)
+        with pytest.raises(KeyboardInterrupt):
+            fabric.execute("SELECT 1")
+    real(held[0])  # the operating system starts it only now
+    held[0].join(5)
+    assert events == ["close"]
+
+
 def test_fabric_leaves_a_statement_that_will_not_stop(monkeypatch, fabric):
     """Closing a handle that another thread is still using can crash the driver."""
     events, release = [], threading.Event()
@@ -983,6 +1001,7 @@ def test_fabric_refuses_unexpected_remote_files_before_uploading(monkeypatch, fa
         ("GET https://b.example/f?X-Amz-Credential=AKIAEXAMPLE%2F2026", "AKIAEXAMPLE"),
         ("GET https://b.example/f?X-Goog-Signature=0a1b2c", "0a1b2c"),
         ("GET https://b.example/f?AWSAccessKeyId=AKIAEXAMPLE&Signature=x%2Fy", "AKIAEXAMPLE"),
+        ('{"signature": "0a1b2c"}', "0a1b2c"),
         ("rejected eyJhbGciOiJub25l.eyJzdWIiOiJ4In0.c2ln", "eyJ"),
         ('{"password": "abc\\', "abc"),
         ('{"password": "abc\\\ndef"}', "def"),
@@ -1090,7 +1109,10 @@ def test_a_saved_fabric_cost_is_removed_when_it_turns_out_wrong(fabric, tmp_path
         return timed, metered
 
     assert collected([first], False) == (1, 1)  # the accelerated statement is not in the history yet
+    assert collected([first], True) == (1, 0)  # only the setting says so, and a setting can be corrected
+    assert collected([first], False) == (1, 1)
     assert collected([first, second], False) == (2, 0)
+    assert collected([first], False) == (2, 0)  # the proof has left the history, but is remembered
     assert collected([], True) == (2, 0)  # the history has expired, but the setting alone decides
 
 
